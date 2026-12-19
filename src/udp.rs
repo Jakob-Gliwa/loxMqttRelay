@@ -22,7 +22,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::mqtt::MqttShared;
+use crate::mqtt::{MqttShared, status_topic_for};
+use crate::process::MqttTopics;
 use crate::config::AppConfig;
 use crate::error::RelayError;
 use crate::util::{is_space, lock_recover, loggable, strip_space};
@@ -274,6 +275,48 @@ fn parse_udp_message(udpmsg: &str) -> Option<ParsedMessage<'_>> {
         payload,
         user_properties,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Topics a datagram may not publish to
+// ---------------------------------------------------------------------------
+
+/// The relay's own topics: its control topics, the config response and the
+/// status topic.
+///
+/// The relay subscribes to its control topics, so a datagram that published to
+/// `config/set` would be a remote configuration change made with the relay's
+/// own broker credentials - past every broker ACL that keeps the sender off
+/// that topic, and by anything that gets one datagram past the sender filter.
+/// The response and status topics are refused alongside them because nothing
+/// but the relay has a reason to write there.
+///
+/// Exact names, not the `base_topic` prefix: MQTT matches topic names byte for
+/// byte, so these are the only spellings that reach the subscription, and the
+/// Miniserver may well publish its own data under the same prefix.
+fn reserved_topics(base_topic: &str) -> HashSet<String> {
+    let topics = MqttTopics::from_base(base_topic);
+    let mut reserved: HashSet<String> = topics.subscriptions().into_iter().collect();
+    reserved.insert(topics.config_response);
+    reserved.insert(status_topic_for(base_topic));
+    reserved
+}
+
+/// Why a parsed topic must not be published, if it must not.
+///
+/// Wildcards and NUL are not valid in a PUBLISH topic name: a broker answers
+/// one with a disconnect, so forwarding it would cost the relay its session
+/// over a single bad datagram.
+fn topic_refusal(topic: &str, reserved: &HashSet<String>) -> Option<&'static str> {
+    if reserved.contains(topic) {
+        Some("it is one of the relay's own control or status topics")
+    } else if topic.contains(['+', '#']) {
+        Some("MQTT wildcards are not allowed in a published topic")
+    } else if topic.contains('\0') {
+        Some("a topic may not contain NUL")
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -689,7 +732,12 @@ fn format_properties(properties: &Option<UserProperties>) -> String {
 /// command channel, and a socket that stops being read is a socket that loses
 /// datagrams in the kernel buffer. The asyncio version spawned a task per
 /// datagram for the same reason.
-fn handle_datagram(shared: &Arc<MqttShared>, data: &[u8], addr: SocketAddr) {
+fn handle_datagram(
+    shared: &Arc<MqttShared>,
+    reserved: &HashSet<String>,
+    data: &[u8],
+    addr: SocketAddr,
+) {
     let msg = decode_utf8_ignore(data);
     // DEBUG, not INFO: the datagram carries whatever the Miniserver sends, and
     // that is nobody's business at the default level.
@@ -704,6 +752,14 @@ fn handle_datagram(shared: &Arc<MqttShared>, data: &[u8], addr: SocketAddr) {
         payload,
         user_properties,
     } = parsed;
+
+    if let Some(reason) = topic_refusal(&topic, reserved) {
+        warn!(
+            "Dropped UDP datagram from {addr} for '{}': {reason}",
+            loggable(&topic)
+        );
+        return;
+    }
 
     if log_enabled!(Level::Debug) {
         debug!(
@@ -737,6 +793,7 @@ fn handle_datagram(shared: &Arc<MqttShared>, data: &[u8], addr: SocketAddr) {
 async fn serve(
     socket: UdpSocket,
     shared: Arc<MqttShared>,
+    reserved: HashSet<String>,
     mut filter: SourceFilter,
     mut late_addresses: mpsc::Receiver<HashSet<IpAddr>>,
     shutdown: Arc<Notify>,
@@ -753,7 +810,7 @@ async fn serve(
             received = socket.recv_from(&mut buf) => match received {
                 Ok((len, addr)) => {
                     if filter.allows(addr.ip()) {
-                        handle_datagram(&shared, &buf[..len], addr);
+                        handle_datagram(&shared, &reserved, &buf[..len], addr);
                     }
                 }
                 Err(e) => {
@@ -798,6 +855,8 @@ pub(crate) struct UdpServer {
     miniserver_ip: String,
     allowed_sources: Vec<String>,
     filter_enabled: bool,
+    /// Topics a datagram may not publish to; see [`reserved_topics`].
+    reserved: HashSet<String>,
     /// Shared with the `start` future, which is what actually spawns the loop.
     running: Arc<Mutex<Option<Running>>>,
 }
@@ -814,6 +873,7 @@ pub(crate) struct StartParams {
     miniserver_ip: String,
     allowed_sources: Vec<String>,
     filter_enabled: bool,
+    reserved: HashSet<String>,
 }
 
 /// Bind the socket, set up the source filter, and start the receive loop.
@@ -825,6 +885,7 @@ pub(crate) async fn start_with(params: StartParams) -> Result<(), RelayError> {
         miniserver_ip,
         allowed_sources,
         filter_enabled,
+        reserved,
     } = params;
 
     // Binding first would report this as "address already in use", which says
@@ -872,6 +933,7 @@ pub(crate) async fn start_with(params: StartParams) -> Result<(), RelayError> {
     let task = tokio::spawn(serve(
         socket,
         shared,
+        reserved,
         filter,
         late_addresses,
         Arc::clone(&shutdown),
@@ -905,6 +967,7 @@ impl UdpServer {
             miniserver_ip: self.miniserver_ip.clone(),
             allowed_sources: self.allowed_sources.clone(),
             filter_enabled: self.filter_enabled,
+            reserved: self.reserved.clone(),
         }
     }
 
@@ -937,6 +1000,7 @@ impl UdpServer {
             miniserver_ip: config.miniserver.miniserver_ip.clone(),
             allowed_sources: config.udp.udp_allowed_sources.clone(),
             filter_enabled: config.udp.udp_source_filter_enabled,
+            reserved: reserved_topics(&config.general.base_topic),
             running: Arc::new(Mutex::new(None)),
         }
     }
@@ -1610,7 +1674,12 @@ mod tests {
         // No client was ever set on it, so every publish is dropped.
         let shared = Arc::new(MqttShared::new());
         let addr: SocketAddr = "192.168.1.10:4711".parse().unwrap();
-        handle_datagram(&shared, b"retain home/status online", addr);
+        handle_datagram(
+            &shared,
+            &reserved_topics("myrelay/"),
+            b"retain home/status online",
+            addr,
+        );
 
         // The publish is spawned, so give it a moment to land.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1648,6 +1717,82 @@ mod tests {
             .filter(|line| line.starts_with("WARN ") && line.contains("home/status"))
             .count();
         assert_eq!(reported, 1, "the loss must be reported once, not twice");
+    }
+
+    // -- topics a datagram may not publish to -------------------------------
+
+    /// A datagram on `config/set` would be a configuration change made with the
+    /// relay's own broker credentials, so every topic the relay listens on or
+    /// owns is refused - and only those exact names.
+    #[test]
+    fn the_relays_own_topics_are_refused() {
+        let reserved = reserved_topics("myrelay/");
+        for topic in [
+            "myrelay/config/set",
+            "myrelay/config/add",
+            "myrelay/config/remove",
+            "myrelay/config/update",
+            "myrelay/config/restart",
+            "myrelay/config/get",
+            "myrelay/config/response",
+            "myrelay/miniserverevent/startup",
+            "myrelay/status",
+        ] {
+            assert!(
+                topic_refusal(topic, &reserved).is_some(),
+                "{topic} got through"
+            );
+        }
+        // The prefix alone is not reserved: the Miniserver may publish its own
+        // data under it.
+        for topic in [
+            "myrelay/temperature",
+            "myrelay/config/setpoint",
+            "other/config/set",
+        ] {
+            assert_eq!(topic_refusal(topic, &reserved), None, "{topic} was refused");
+        }
+    }
+
+    /// A wildcard or NUL in a PUBLISH topic makes the broker drop the session.
+    #[test]
+    fn topics_the_broker_would_disconnect_over_are_refused() {
+        let reserved = reserved_topics("myrelay/");
+        for topic in ["home/#", "home/+/light", "#", "home/\0light"] {
+            assert!(
+                topic_refusal(topic, &reserved).is_some(),
+                "{topic:?} got through"
+            );
+        }
+    }
+
+    /// The parse puts spaces in a topic and the check runs on what was parsed,
+    /// so the refusal holds for the full datagram, retain included.
+    #[test]
+    fn a_datagram_aimed_at_a_control_topic_is_refused_after_parsing() {
+        let reserved = reserved_topics("myrelay/");
+        for datagram in [
+            r#"publish myrelay/config/set {"cache_size": 5}"#,
+            "retain myrelay/config/restart now",
+            "myrelay/config/update x",
+        ] {
+            let parsed = parse_udp_message(datagram).expect("a valid datagram");
+            assert!(
+                topic_refusal(&parsed.topic, &reserved).is_some(),
+                "{datagram} got through"
+            );
+        }
+    }
+
+    /// The listener the relay builds carries the reserved set for its own
+    /// `base_topic`, not a default one.
+    #[test]
+    fn the_listener_reserves_the_configured_base_topic() {
+        let mut config = crate::config::AppConfig::default();
+        config.general.base_topic = "house/relay/".to_owned();
+        let server = UdpServer::build(&config, Arc::new(MqttShared::new()));
+        assert!(server.reserved.contains("house/relay/config/set"));
+        assert!(server.reserved.contains("house/relay/status"));
     }
 
     #[test]

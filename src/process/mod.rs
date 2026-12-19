@@ -707,6 +707,15 @@ impl<E: Egress> Core<E> {
             let Some(item) = slot else {
                 continue;
             };
+            if let Some(reason) = command_refusal(&item.normalized, &item.value) {
+                error!(
+                    "Not sending {} (as {})={} to the Miniserver: {reason}",
+                    loggable(&item.topic),
+                    loggable(&item.normalized),
+                    loggable(&item.value)
+                );
+                continue;
+            }
             let Err(error) = self.egress.send(&item.normalized, &item.value).await else {
                 continue;
             };
@@ -729,6 +738,42 @@ impl<E: Egress> Core<E> {
             );
         }
     }
+}
+
+/// Why a value must not go out as `jdev/sps/io/{name}/{value}`, if it must not.
+///
+/// The websocket client builds that command by plain formatting, so a `/` in
+/// either part would add path segments of its own: a value of `1/pulse` turns
+/// a write to one input into a different command on the same block. The
+/// normalized name never contains one - [`flatten::normalize_topic_str`] maps
+/// `/` to `_` - but it is checked anyway, because this is the last place
+/// before the wire and costs one scan of a short string.
+///
+/// The one exception is the `[base64:...]` wrapper [`decode_payload`] makes of
+/// a binary payload. Standard Base64 uses `/` as a digit, and that encoding is
+/// the format the Miniserver side already decodes. It cannot be used to pick a
+/// command: whatever the bytes, the first segment after the name starts with
+/// `[base64:`, which is no command any block knows.
+fn command_refusal(name: &str, value: &str) -> Option<&'static str> {
+    if value.contains('/') && !is_base64_wrapper(value) {
+        Some("a '/' in the value would change the Miniserver command")
+    } else if name.contains('/') {
+        Some("a '/' in the input name would change the Miniserver command")
+    } else {
+        None
+    }
+}
+
+/// Whether a value is exactly what [`decode_payload`] makes of binary data.
+fn is_base64_wrapper(value: &str) -> bool {
+    value
+        .strip_prefix("[base64:")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|digits| {
+            digits
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        })
 }
 
 /// Resolve target topic and filter verdict once, at learn time.
@@ -819,6 +864,53 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+
+    /// A `/` in a value would add path segments to `jdev/sps/io/{name}/{value}`,
+    /// so that value stays home - and only that one: the rest of the message
+    /// still goes out. Sent three times so both routes are exercised: the first
+    /// message is learned, the later ones run on the cached plan.
+    #[tokio::test]
+    async fn a_value_with_a_slash_is_not_sent_and_the_rest_is() {
+        let core = core(config());
+        for round in 0..3 {
+            assert_eq!(
+                core.run("dev/x", r#"{"a":"1/pulse","b":2}"#).await,
+                vec![("dev_x_b".to_string(), "2".to_string())],
+                "round {round}"
+            );
+        }
+        // A plain message with a slash in its whole payload is refused as well.
+        assert!(core.run("dev/y", "on/../../reboot").await.is_empty());
+    }
+
+    #[test]
+    fn the_command_check_names_both_parts() {
+        assert!(command_refusal("dev_x", "1/pulse").is_some());
+        assert!(command_refusal("dev/x", "1").is_some());
+        for value in ["1", "on", "22.5", "50%", "a b", ""] {
+            assert_eq!(command_refusal("dev_x", value), None, "{value:?}");
+        }
+    }
+
+    /// Binary payloads go out Base64-encoded, and Base64 has `/` among its
+    /// digits - but only the exact wrapper is let through, not anything that
+    /// merely starts like it.
+    #[test]
+    fn only_the_exact_base64_wrapper_may_carry_a_slash() {
+        assert_eq!(command_refusal("dev_x", "[base64://4=]"), None);
+        assert_eq!(command_refusal("dev_x", "[base64:ab/c+d==]"), None);
+        for value in [
+            "[base64:ab/c] /pulse",
+            "[base64:a b/c]",
+            "[base64:ab/c",
+            "x[base64:/]",
+        ] {
+            assert!(
+                command_refusal("dev_x", value).is_some(),
+                "{value:?} got through"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn json_is_flattened_into_one_value_per_leaf() {

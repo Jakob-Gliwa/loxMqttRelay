@@ -22,6 +22,14 @@ const ZIP_MAGIC: &[u8; 2] = b"PK";
 /// The entry a deployment archive keeps the configuration in.
 const ZIP_ENTRY: &[u8] = b"sps0.LoxCC";
 
+/// The most decompressed output any of the three paths will produce.
+///
+/// A real configuration XML is a few megabytes. Every size this module reads
+/// is a 32-bit field in a file that crossed the network as plaintext HTTP, so
+/// without a ceiling one forged header is a 4 GiB allocation - and an LZ4 frame
+/// carries no size at all. The same figure as the download cap in `http.rs`.
+const MAX_DECOMPRESSED: usize = 64 << 20;
+
 /// The configuration XML, out of whichever wrapper it arrived in.
 pub(crate) fn decompress(payload: &[u8]) -> Result<Vec<u8>, SyncError> {
     if payload.starts_with(ZIP_MAGIC) {
@@ -46,6 +54,11 @@ fn read_container(container: &[u8]) -> Result<Vec<u8>, SyncError> {
     let compressed_size = u32::from_le_bytes(container[4..8].try_into().unwrap()) as usize;
     let uncompressed_size = u32::from_le_bytes(container[8..12].try_into().unwrap()) as usize;
     let checksum = u32::from_le_bytes(container[12..16].try_into().unwrap());
+    if uncompressed_size > MAX_DECOMPRESSED {
+        return Err(SyncError::Container(format!(
+            "Uncompressed size {uncompressed_size} exceeds the {MAX_DECOMPRESSED}-byte limit"
+        )));
+    }
 
     let payload = &container[16..];
     // The bytes are already in hand, so the check is that there are enough of
@@ -90,13 +103,13 @@ fn is_lz4_frame(data: &[u8]) -> bool {
 /// Decompress an LZ4 payload of either flavour.
 fn decompress_lz4(data: &[u8], uncompressed_size: usize) -> Result<Vec<u8>, SyncError> {
     if is_lz4_frame(data) {
-        return decompress_frame(data);
+        return decompress_frame(data, MAX_DECOMPRESSED);
     }
     match decompress_block(data, uncompressed_size) {
         Ok(out) => Ok(out),
         // Possibly misidentified - try the other way round before giving up,
         // exactly as `_decompress_loxcc_block_lz4` did.
-        Err(block_error) => decompress_frame(data).map_err(|_| block_error),
+        Err(block_error) => decompress_frame(data, MAX_DECOMPRESSED).map_err(|_| block_error),
     }
 }
 
@@ -123,13 +136,23 @@ fn decompress_block(data: &[u8], uncompressed_size: usize) -> Result<Vec<u8>, Sy
     }
 }
 
-fn decompress_frame(data: &[u8]) -> Result<Vec<u8>, SyncError> {
+/// LZ4 frame mode, stopped at `limit` bytes of output.
+///
+/// A frame declares no size the header could be checked against, so the
+/// ceiling is enforced while reading: one byte past it is enough to know.
+fn decompress_frame(data: &[u8], limit: usize) -> Result<Vec<u8>, SyncError> {
     use std::io::Read as _;
 
     let mut out = Vec::new();
     lz4_flex::frame::FrameDecoder::new(data)
+        .take(limit as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|e| SyncError::Container(format!("LZ4 decompression failed: {e}")))?;
+    if out.len() > limit {
+        return Err(SyncError::Container(format!(
+            "LZ4 frame decompresses to more than the {limit}-byte limit"
+        )));
+    }
     Ok(out)
 }
 
@@ -209,6 +232,12 @@ fn read_local<'a>(
         .get(start..start + compressed)
         .ok_or_else(|| SyncError::Archive("the entry is truncated".to_owned()))?;
 
+    if uncompressed > MAX_DECOMPRESSED {
+        return Err(SyncError::Archive(format!(
+            "the entry would inflate to {uncompressed} bytes, over the \
+             {MAX_DECOMPRESSED}-byte limit"
+        )));
+    }
     match method {
         0 => Ok(Cow::Borrowed(data)),
         8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, uncompressed)
@@ -486,4 +515,43 @@ mod tests {
         assert!(decompress(&zip).is_err());
     }
 
+    // -- the decompression ceiling ------------------------------------------
+
+    /// A header that claims 4 GiB is refused before anything is allocated -
+    /// the block path used to size its buffer straight from this field.
+    #[test]
+    fn a_container_claiming_an_absurd_size_is_refused_up_front() {
+        let mut forged = container(XML);
+        forged[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let error = decompress(&forged).unwrap_err().to_string();
+        assert!(error.contains("exceeds the"), "{error}");
+    }
+
+    /// A frame declares no size, so the limit holds while reading.
+    #[test]
+    fn a_frame_is_stopped_at_the_limit() {
+        use std::io::Write as _;
+        let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        encoder.write_all(&[0u8; 4096]).expect("encode");
+        let frame = encoder.finish().expect("finish");
+
+        let error = decompress_frame(&frame, 1024).unwrap_err().to_string();
+        assert!(error.contains("more than the 1024-byte limit"), "{error}");
+        // Exactly at the limit is still fine.
+        assert_eq!(decompress_frame(&frame, 4096).expect("fits").len(), 4096);
+    }
+
+    /// The zip path's inflate is bounded by the central directory's size, so
+    /// that size is held to the same ceiling.
+    #[test]
+    fn a_zip_entry_claiming_an_absurd_size_is_refused() {
+        let mut zip = archive(ZIP_ENTRY, &container(XML), true, 0);
+        let central = zip
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("a central directory");
+        zip[central + 24..central + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+        let error = decompress(&zip).unwrap_err().to_string();
+        assert!(error.contains("over the"), "{error}");
+    }
 }

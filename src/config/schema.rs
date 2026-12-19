@@ -119,9 +119,14 @@ pub(crate) struct FieldSpec {
     pub(crate) checks: &'static [Check],
     /// Refused over MQTT.
     ///
-    /// Validation cannot catch these: another host is a perfectly valid value,
-    /// and after the restart an update triggers the relay would authenticate
-    /// there with the configured credentials.
+    /// Validation cannot catch these: every value they take is a valid one.
+    /// Two groups. Endpoints and credentials, because after the restart an
+    /// update triggers the relay would authenticate somewhere else with the
+    /// configured credentials. And the fields that decide who may reach the
+    /// Miniserver at all - the whitelist, whether it is synced, and the UDP
+    /// sender filter - because loosening them over MQTT would let anyone who
+    /// can publish to the control topic, or get one datagram past the filter,
+    /// widen their own access to every input the Miniserver user can reach.
     pub(crate) protected: bool,
 }
 
@@ -226,7 +231,7 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         section: ConfigSection::Miniserver,
         kind: FieldKind::Bool,
         checks: &[],
-        protected: false,
+        protected: true,
     },
     // -- topics -------------------------------------------------------------
     FieldSpec {
@@ -248,7 +253,7 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         section: ConfigSection::Topics,
         kind: FieldKind::StrSet,
         checks: &[],
-        protected: false,
+        protected: true,
     },
     FieldSpec {
         name: "do_not_forward",
@@ -285,14 +290,14 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         section: ConfigSection::Udp,
         kind: FieldKind::Bool,
         checks: &[],
-        protected: false,
+        protected: true,
     },
     FieldSpec {
         name: "udp_allowed_sources",
         section: ConfigSection::Udp,
         kind: FieldKind::StrList,
         checks: &[],
-        protected: false,
+        protected: true,
     },
 ];
 

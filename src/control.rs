@@ -294,6 +294,11 @@ mod tests {
             // Protected: another host would be authenticated against with these
             // credentials after the restart.
             br#"{"host": "evil.example"}"#.as_slice(),
+            // Protected: each of these widens who may reach the Miniserver.
+            br#"{"topic_whitelist": ["any_input"]}"#.as_slice(),
+            br#"{"sync_with_miniserver": false}"#.as_slice(),
+            br#"{"udp_source_filter_enabled": false}"#.as_slice(),
+            br#"{"udp_allowed_sources": ["203.0.113.9"]}"#.as_slice(),
             br#"{"no_such_field": 1}"#.as_slice(),
             br#"{"udp_in_port": 0}"#.as_slice(),
             br#"{"cache_size": "not a number"}"#.as_slice(),

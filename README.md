@@ -199,6 +199,8 @@ If no address can be resolved at all, the filter has nothing to compare against 
 
 Docker bridge networking usually preserves the sender address, so the filter works as expected. If datagrams instead arrive from the container gateway (for example `172.17.0.1` with Docker's userland proxy or Docker Desktop), the real sender is hidden by Docker and cannot be checked. Those datagrams are accepted and a warning is logged once - restrict the UDP port on the host firewall or run the container with `network_mode: host` in that case.
 
+A datagram may not publish to the relay's own topics - its control topics (`{base_topic}config/set` and the rest), `{base_topic}config/response` and `{base_topic}status` - nor to a topic with an MQTT wildcard (`+`, `#`) in it. Those datagrams are dropped and logged: the relay publishes with its own broker credentials, so a datagram on `config/set` would otherwise be a configuration change that bypasses your broker ACLs.
+
 Since anything that can publish to MQTT can control connected devices, restrict the UDP port on your firewall and use broker ACLs (for example in Mosquitto) as a second layer.
 
 ## Basic Setup
@@ -438,9 +440,13 @@ Topics and payloads in these lines come from outside, so control characters are
 escaped and long values are cut at 256 bytes with the original length appended.
 A payload cannot forge a log line of its own.
 
-Reconnects are intentionally simple: a fixed 15 second retry, plus one immediate
-attempt when a working session drops, and a 5 minute interval once the broker
-has refused authentication ten times in a row. After every reconnect the relay
+Reconnects back off quickly and stay short: the first retry comes within a
+second, each failure in a row doubles the wait up to 15 seconds (with jitter,
+so several clients do not redial in lockstep), and a session that had been up
+for 15 seconds or more is redialled within a second when it drops. Once the
+broker has refused the login ten times in a row the relay waits 5 minutes
+between attempts, so wrong credentials do not hit an account lockout every few
+seconds. After every reconnect the relay
 resubscribes and publishes `<base_topic>status`: `Connected` when every filter
 was granted, `Degraded` when any was not. A `SUBSCRIBE` that does not reach the
 broker at all is retried on the spot, backing off from 2 to 60 seconds, because
@@ -487,6 +493,14 @@ For example:
 - `home/living%room/temp` becomes `home_living_room_temp`
 
 This ensures compatibility with Loxone's naming restrictions while maintaining topic readability.
+
+Values are not rewritten, so a value containing `/` is **not** forwarded: the
+Miniserver command is `jdev/sps/io/{input}/{value}`, and a slash in the value
+would add path segments that turn it into a different command. Such a value is
+dropped with an error in the log; the other values of the same message are still
+sent. The one exception is a binary payload, which is forwarded as
+`[base64:...]` - Base64 uses `/` as a digit, and that wrapper cannot spell a
+command.
 
 #### Topic Whitelist
 Alternatively to (or in combination with subscription filters) a topic whitelist can be defined. Only topics contained in the whitelist will be forwarded to the Miniserver. The topic whitelist is applied to the processed topics (so with boolean mapping and json flatteining applied if so selected) and with the normalization to send it to the Miniserver (so "device/status" becomes "device_status"):
@@ -594,7 +608,7 @@ An update is applied in full or not at all. Every field is checked before
 anything is written, and a rejected update is logged and leaves both the running
 configuration and `config.toml` untouched - no restart is triggered either.
 
-Two things are refused:
+Three things are refused:
 
 - **Wrong types.** `{"cache_size": "many"}` is rejected instead of being written
   to the file. Since an update restarts the relay, an unusable value would
@@ -605,11 +619,22 @@ Two things are refused:
   them - but pointing the relay at another host would make it authenticate
   there with your Miniserver credentials. Change these in `config.toml` and
   restart.
+- **Access control.** `topic_whitelist`, `sync_with_miniserver`,
+  `udp_source_filter_enabled` and `udp_allowed_sources` decide who may reach
+  your Miniserver at all. Loosening them over MQTT would let anyone who can
+  publish to the control topic widen their own access to every input the
+  Miniserver user can reach, so they are changed in `config.toml` only.
 
-Everything else - subscriptions, filters, whitelist, `do_not_forward` and the
-processing options - can be changed remotely. Note that anyone able to publish
-to `{base_topic}config/#` can do so, so restrict that prefix in your broker ACL
+Everything else - subscriptions, `subscription_filters`, `do_not_forward` and
+the processing options - can be changed remotely. The filters can only narrow
+what the whitelist already allows. Note that anyone able to publish to
+`{base_topic}config/#` can do so, so restrict that prefix in your broker ACL
 separately from your data topics.
+
+Control messages must be sent **without** the retain flag. A retained command
+would run again on every start - a retained `config/restart` would restart the
+relay forever - so the relay ignores retained messages on its control topics
+and logs a warning instead.
 
 ### List Management
 
@@ -621,7 +646,7 @@ Set will ceompletely overwrite the current settings with the given keys.
 ```json
 {
     "subscriptions": ["new/topic1", "new/topic2"],
-    "topic_whitelist": ["new_whitelist_topic"]
+    "do_not_forward": [".*/debug$"]
 }
 ```
 
@@ -632,8 +657,7 @@ Add is just available for lists and will add the given elements to the list of t
 
 ```json
 {
-    "subscriptions": ["additional/topic"],
-    "topic_whitelist": ["new_allowed_topic"]
+    "subscriptions": ["additional/topic"]
 }
 ```
 
@@ -644,8 +668,7 @@ Remove is just available for lists and will remove the given elements to the lis
 
 ```json
 {
-    "subscriptions": ["topic/to/remove"],
-    "topic_whitelist": ["topic_to_unallow"]
+    "subscriptions": ["topic/to/remove"]
 }
 ```
 
