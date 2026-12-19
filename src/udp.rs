@@ -1040,10 +1040,10 @@ mod tests {
     static RECORDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     impl log::Log for Recorder {
-        fn enabled(&self, _: &log::Metadata) -> bool {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
             true
         }
-        fn log(&self, record: &log::Record) {
+        fn log(&self, record: &log::Record<'_>) {
             if let Ok(mut lines) = RECORDED.lock() {
                 lines.push(format!("{} {}", record.level(), record.args()));
             }
@@ -1682,7 +1682,7 @@ mod tests {
         );
 
         // The publish is spawned, so give it a moment to land.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let line = loop {
             let found = RECORDED
                 .lock()
@@ -1788,7 +1788,7 @@ mod tests {
     /// `base_topic`, not a default one.
     #[test]
     fn the_listener_reserves_the_configured_base_topic() {
-        let mut config = crate::config::AppConfig::default();
+        let mut config = AppConfig::default();
         config.general.base_topic = "house/relay/".to_owned();
         let server = UdpServer::build(&config, Arc::new(MqttShared::new()));
         assert!(server.reserved.contains("house/relay/config/set"));
@@ -1828,7 +1828,7 @@ mod tests {
     }
 
     fn listener(port: u16) -> UdpServer {
-        let mut config = crate::config::AppConfig::default();
+        let mut config = AppConfig::default();
         config.udp.udp_in_port = i64::from(port);
         // No filtering and a numeric address: nothing here should depend on a
         // name resolving.

@@ -14,6 +14,11 @@ use log::{error, info};
 
 use loxmqttrelay::{Exit, Relay, Signals, cli, config, logging};
 
+/// musl's malloc takes one global lock per allocation; see the note on the
+/// `mimalloc` dependency in Cargo.toml for what that cost on the hot path.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// How long the runtime is given to let its tasks finish before the process
 /// ends. Everything that matters has already been closed by `shutdown`; this is
 /// only so the sockets are released before a re-exec re-binds them.

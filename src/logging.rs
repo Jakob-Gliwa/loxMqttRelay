@@ -92,6 +92,10 @@ fn parse_level(text: &str) -> Option<LevelFilter> {
 }
 
 #[cfg(test)]
+#[allow(
+    unsafe_code,
+    reason = "set_var/remove_var on LOG_LEVEL; nextest runs each test in its own process"
+)]
 mod tests {
     use super::*;
     use crate::cli::LogLevel;

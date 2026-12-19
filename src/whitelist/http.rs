@@ -280,7 +280,7 @@ Music.json
 
     pub(in crate::whitelist) enum Reply {
         Body(Vec<u8>),
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "a reply shape kept for tests that need an error status")]
         Status(u16),
         /// Accept the connection and never answer.
         Silent,

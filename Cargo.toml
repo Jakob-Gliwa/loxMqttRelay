@@ -2,6 +2,8 @@
 name = "loxmqttrelay"
 version = "0.5.1"
 edition = "2024"
+# The toolchain CI and the image build with; mqtt-glide 0.6 alone needs 1.88.
+rust-version = "1.100"
 
 [lib]
 name = "loxmqttrelay"
@@ -92,3 +94,21 @@ hyper = { version = "1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 http-body-util = "0.1.5"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+# The relay's allocator. The image links musl statically, and musl's own malloc
+# serialises every allocation behind one lock: on the data hot path, measured
+# with four runtime workers on aarch64, it made a message about ten times as
+# expensive as mimalloc does, and even single-threaded it cost about 50% more.
+# The price is a few MB more resident memory. Set in main.rs only, so the
+# launcher and the tests keep the system allocator.
+mimalloc = { version = "0.1.52", default-features = false }
+
+[lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+# deny, not forbid: the logging tests set an environment variable, which is
+# unsafe since edition 2024, and allow it there with the reason.
+unsafe_code = "deny"
+
+[lints.clippy]
+# An `allow` has to say why, so the next reader can tell whether it still holds.
+allow_attributes_without_reason = "warn"

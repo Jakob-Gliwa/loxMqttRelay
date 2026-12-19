@@ -503,7 +503,7 @@ mod tests {
     fn a_failed_sync_keeps_the_configured_whitelist() {
         let (relay, dir) = relay_with(synced());
 
-        relay.apply_whitelist(Err(crate::whitelist::SyncError::NoHost));
+        relay.apply_whitelist(Err(whitelist::SyncError::NoHost));
 
         let expected: BTreeSet<String> =
             ["initial_topic1".to_owned(), "initial_topic2".to_owned()].into();
@@ -527,7 +527,7 @@ mod tests {
         relay.apply_whitelist(Ok(Vec::new()));
         assert!(!file.exists(), "an empty sync wrote the file");
 
-        relay.apply_whitelist(Err(crate::whitelist::SyncError::NoHost));
+        relay.apply_whitelist(Err(whitelist::SyncError::NoHost));
         assert!(!file.exists(), "a failed sync wrote the file");
 
         // A successful one does, which is what makes the above meaningful.

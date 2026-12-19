@@ -136,7 +136,7 @@ pub(crate) async fn sync_whitelist(
     password: &str,
 ) -> Result<Vec<String>, SyncError> {
     let config_xml = load_miniserver_config(endpoint, user, password).await?;
-    let inputs = xml::extract_inputs(&config_xml)?;
+    let inputs = extract_inputs(&config_xml)?;
     info!("Extracted {} inputs from miniserver configuration", inputs.len());
     Ok(inputs)
 }
@@ -174,7 +174,6 @@ pub(crate) async fn load_miniserver_config(
 /// off this machine.
 #[cfg(test)]
 use self::loxcc::decompress as decompress_loxcc;
-#[cfg(test)]
 use self::xml::extract_inputs;
 
 #[cfg(test)]

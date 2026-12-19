@@ -927,7 +927,7 @@ mod tests {
     // visible: the publish says why, and the last few stay readable.
 
     fn unconnected() -> MqttClient {
-        let mut config = crate::config::AppConfig::default();
+        let mut config = AppConfig::default();
         config.broker.host = "127.0.0.1".to_owned();
         config.broker.port = 1883;
         config.general.base_topic = "myrelay/".to_owned();
@@ -1013,7 +1013,7 @@ mod tests {
     /// The status topic hangs off the configured base topic.
     #[test]
     fn the_status_topic_follows_the_base_topic() {
-        let mut config = crate::config::AppConfig::default();
+        let mut config = AppConfig::default();
         config.general.base_topic = "somewhere/else/".to_owned();
         assert_eq!(
             MqttClient::build(&config).status_topic(),
@@ -1024,7 +1024,7 @@ mod tests {
     /// An empty broker user means no credentials at all, not empty ones.
     #[test]
     fn an_empty_user_is_no_credentials() {
-        let mut config = crate::config::AppConfig::default();
+        let mut config = AppConfig::default();
         config.broker.user = Some(String::new());
         config.broker.password = Some("ignored".to_owned());
         assert!(MqttClient::build(&config).credentials.is_none());
@@ -1040,7 +1040,7 @@ mod tests {
     /// The default is glide's own, so leaving the field out changes nothing.
     #[test]
     fn the_ack_timeout_defaults_to_glides_and_follows_the_config() {
-        let mut config = crate::config::AppConfig::default();
+        let mut config = AppConfig::default();
         assert_eq!(
             MqttClient::build(&config).ack_timeout,
             mqtt_glide::DEFAULT_ACK_TIMEOUT
