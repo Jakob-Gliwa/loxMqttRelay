@@ -14,10 +14,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::schema::{ConfigSection, FieldKind, FIELDS, field, fields_of};
+use super::schema::{ConfigSection, FIELDS, FieldKind, field, fields_of};
 use super::update::ListMode;
-use super::value::{CfgValue, parse_json, parse_toml};
 use super::validate::validate_document;
+use super::value::{CfgValue, parse_json, parse_toml};
 use super::{AppConfig, ConfigStore};
 
 /// Where the expectations live. See the README there.
@@ -160,7 +160,8 @@ fn every_field_round_trips() {
             spec.name
         );
         assert_ne!(
-            config, AppConfig::default(),
+            config,
+            AppConfig::default(),
             "'{}' was written but nothing changed",
             spec.name
         );
@@ -175,7 +176,10 @@ fn the_defaults_are_what_the_file_says() {
     assert_eq!(saved, expected, "an empty file is the explicit defaults");
 
     let store = ConfigStore::new("unused.toml", AppConfig::default());
-    assert_eq!(String::from_utf8(store.safe_json()).unwrap(), read_spec("empty.safe.json").trim_end());
+    assert_eq!(
+        String::from_utf8(store.safe_json()).unwrap(),
+        read_spec("empty.safe.json").trim_end()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -327,7 +331,10 @@ fn every_update_is_applied_or_refused_as_specified() {
                 "{case}: the golden was expected to succeed"
             );
             let message = outcome.expect_err("the pattern should now be refused").0;
-            assert!(message.contains("has an invalid pattern"), "{case}: {message}");
+            assert!(
+                message.contains("has an invalid pattern"),
+                "{case}: {message}"
+            );
             let _ = fs::remove_dir_all(&dir);
             seen += 1;
             continue;
@@ -494,8 +501,8 @@ fn load_refuses_exactly_the_documents_with_problems() {
         let file = dir.join("config.toml");
         fs::write(&file, read_spec(&format!("inputs/{name}.toml"))).expect("seed");
 
-        let refused = !listed_problems(&name).is_empty()
-            || EXPECTED_TO_BE_REFUSED.contains(&name.as_str());
+        let refused =
+            !listed_problems(&name).is_empty() || EXPECTED_TO_BE_REFUSED.contains(&name.as_str());
         match ConfigStore::load(&file) {
             Ok(store) => {
                 assert!(!refused, "{name}: should have been refused");
@@ -612,7 +619,10 @@ fn a_section_update_merges_in_every_mode() {
 
     store.update_section(
         ConfigSection::Topics,
-        &[("subscriptions".to_owned(), CfgValue::from_strings(["a/#", "b/#"]))],
+        &[(
+            "subscriptions".to_owned(),
+            CfgValue::from_strings(["a/#", "b/#"]),
+        )],
         ListMode::Set,
     );
     assert_eq!(store.snapshot().topics.subscriptions, ["a/#", "b/#"]);
@@ -620,7 +630,10 @@ fn a_section_update_merges_in_every_mode() {
     // `add` appends and dedupes, keeping first-seen order.
     store.update_section(
         ConfigSection::Topics,
-        &[("subscriptions".to_owned(), CfgValue::from_strings(["b/#", "c/#"]))],
+        &[(
+            "subscriptions".to_owned(),
+            CfgValue::from_strings(["b/#", "c/#"]),
+        )],
         ListMode::Add,
     );
     assert_eq!(store.snapshot().topics.subscriptions, ["a/#", "b/#", "c/#"]);
@@ -635,7 +648,10 @@ fn a_section_update_merges_in_every_mode() {
     // A set stays sorted whatever order it is merged in.
     store.update_section(
         ConfigSection::Topics,
-        &[("topic_whitelist".to_owned(), CfgValue::from_strings(["zulu", "alpha"]))],
+        &[(
+            "topic_whitelist".to_owned(),
+            CfgValue::from_strings(["zulu", "alpha"]),
+        )],
         ListMode::Add,
     );
     assert_eq!(
@@ -657,7 +673,10 @@ fn the_store_survives_concurrent_use() {
     use std::thread;
 
     let dir = tempdir("concurrent");
-    let store = Arc::new(ConfigStore::new(dir.join("config.toml"), AppConfig::default()));
+    let store = Arc::new(ConfigStore::new(
+        dir.join("config.toml"),
+        AppConfig::default(),
+    ));
 
     let writers: Vec<_> = (0..8)
         .map(|i| {

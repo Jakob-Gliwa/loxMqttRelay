@@ -258,9 +258,15 @@ pub(crate) struct Core<E: Egress> {
     whitelist_required: bool,
     /// Sized from `general.cache_size`, and read only by the reference helpers
     /// below - see the note there.
-    #[allow(dead_code, reason = "read by the reference helpers, not by the message path")]
+    #[allow(
+        dead_code,
+        reason = "read by the reference helpers, not by the message path"
+    )]
     convert_bool_cache: Mutex<LruCache<String, String>>,
-    #[allow(dead_code, reason = "read by the reference helpers, not by the message path")]
+    #[allow(
+        dead_code,
+        reason = "read by the reference helpers, not by the message path"
+    )]
     normalize_topic_cache: Mutex<LruCache<String, String>>,
     // Learned JSON layout per topic. Plans bake in the filter verdicts, so every
     // mutation of a filter or the whitelist has to drop them.
@@ -325,7 +331,10 @@ impl<E: Egress> Core<E> {
     /// configuration is immutable for the process lifetime - a config change
     /// re-execs - so `update_*` has exactly one production caller between them:
     /// the whitelist sync, through `update_topic_whitelist`.
-    #[allow(dead_code, reason = "the readable surface of state the message path reaches inline")]
+    #[allow(
+        dead_code,
+        reason = "the readable surface of state the message path reaches inline"
+    )]
     pub(crate) fn convert_booleans(&self) -> bool {
         self.convert_booleans
     }
@@ -358,7 +367,10 @@ impl<E: Egress> Core<E> {
 
     // -- configuration ------------------------------------------------------
 
-    #[allow(dead_code, reason = "a config change re-execs, so only the whitelist changes at runtime")]
+    #[allow(
+        dead_code,
+        reason = "a config change re-execs, so only the whitelist changes at runtime"
+    )]
     pub(crate) fn update_subscription_filters(
         &self,
         filters: Vec<String>,
@@ -370,7 +382,10 @@ impl<E: Egress> Core<E> {
         Ok(())
     }
 
-    #[allow(dead_code, reason = "a config change re-execs, so only the whitelist changes at runtime")]
+    #[allow(
+        dead_code,
+        reason = "a config change re-execs, so only the whitelist changes at runtime"
+    )]
     pub(crate) fn update_do_not_forward(&self, filters: Vec<String>) -> Result<(), FilterError> {
         debug!("Updating do_not_forward filters: {filters:?}");
         let compiled = compile_filters("do_not_forward", &filters)?;
@@ -386,7 +401,10 @@ impl<E: Egress> Core<E> {
         self.invalidate_shapes();
     }
 
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
+    #[allow(
+        dead_code,
+        reason = "the reference implementation the pinning tests diff against"
+    )]
     pub(crate) fn subscription_filters(&self) -> Vec<String> {
         self.subscription_filters
             .load()
@@ -395,7 +413,10 @@ impl<E: Egress> Core<E> {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
+    #[allow(
+        dead_code,
+        reason = "the reference implementation the pinning tests diff against"
+    )]
     pub(crate) fn do_not_forward_patterns(&self) -> Vec<String> {
         self.do_not_forward
             .load()
@@ -404,7 +425,10 @@ impl<E: Egress> Core<E> {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
+    #[allow(
+        dead_code,
+        reason = "the reference implementation the pinning tests diff against"
+    )]
     pub(crate) fn topic_whitelist(&self) -> HashSet<String> {
         self.topic_whitelist.load().as_ref().clone()
     }
@@ -421,7 +445,10 @@ impl<E: Egress> Core<E> {
     ///
     /// Cached plans are left in place: they stay valid (a filter change clears
     /// them anyway), so switching back does not force a relearn.
-#[allow(dead_code, reason = "the kill switch the differential suite flips to compare both routes")]
+    #[allow(
+        dead_code,
+        reason = "the kill switch the differential suite flips to compare both routes"
+    )]
     pub(crate) fn set_shape_cache_enabled(&self, enabled: bool) {
         debug!(
             "Shape cache {}",
@@ -430,7 +457,10 @@ impl<E: Egress> Core<E> {
         self.shape_cache_enabled.store(enabled, Ordering::Relaxed);
     }
 
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
+    #[allow(
+        dead_code,
+        reason = "the reference implementation the pinning tests diff against"
+    )]
     pub(crate) fn shape_stats(&self) -> (usize, u64) {
         let store = lock_recover(&self.shape_cache);
         (store.plan_count(), store.learns)
@@ -469,7 +499,10 @@ impl<E: Egress> Core<E> {
     /// they normalize is a freshly built `topic/key`, so they use
     /// [`flatten::normalize_topic_str`] and this stays the reference a
     /// normalization test pins them against.
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
+    #[allow(
+        dead_code,
+        reason = "the reference implementation the pinning tests diff against"
+    )]
     pub(crate) fn normalize_topic(&self, topic: &str) -> String {
         let mut cache = lock_recover(&self.normalize_topic_cache);
         if let Some(cached) = cache.get(topic) {
@@ -480,7 +513,10 @@ impl<E: Egress> Core<E> {
         normalized
     }
 
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
+    #[allow(
+        dead_code,
+        reason = "the reference implementation the pinning tests diff against"
+    )]
     pub(crate) fn is_in_whitelist(&self, topic: &str) -> bool {
         let normalized = self.normalize_topic(topic);
         self.topic_whitelist.load().contains(&normalized)
@@ -506,7 +542,10 @@ impl<E: Egress> Core<E> {
     /// test diffs the shared one against over the whole keyword table, which is
     /// what keeps the mapping pinned once the two routes no longer disagree by
     /// construction.
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
+    #[allow(
+        dead_code,
+        reason = "the reference implementation the pinning tests diff against"
+    )]
     pub(crate) fn convert_boolean(&self, val: &str) -> String {
         let mut cache = lock_recover(&self.convert_bool_cache);
         if let Some(cached) = cache.get(val) {
@@ -568,7 +607,10 @@ impl<E: Egress> Core<E> {
             if let Some(filters) = filters.as_ref()
                 && filters.is_match(topic)
             {
-                debug!("Topic '{}' filtered by subscription filter", loggable(topic));
+                debug!(
+                    "Topic '{}' filtered by subscription filter",
+                    loggable(topic)
+                );
                 return;
             }
         }
@@ -1125,7 +1167,10 @@ mod tests {
         dom.set_shape_cache_enabled(false);
         // "b/c" and "b%c" both normalize to dev_x_b_c.
         let payload = r#"{"b/c":1,"b%c":2}"#;
-        assert_eq!(plan.run("dev/x", payload).await, dom.run("dev/x", payload).await);
+        assert_eq!(
+            plan.run("dev/x", payload).await,
+            dom.run("dev/x", payload).await
+        );
     }
 
     #[test]
@@ -1239,7 +1284,11 @@ mod tests {
         ]);
         assert_eq!(
             core.topic_whitelist(),
-            ["some_allowed_topic".to_string(), "another_allowed_topic".to_string()].into()
+            [
+                "some_allowed_topic".to_string(),
+                "another_allowed_topic".to_string()
+            ]
+            .into()
         );
     }
 
@@ -1277,5 +1326,4 @@ mod tests {
         off.convert_booleans = false;
         assert!(!core(off).convert_booleans());
     }
-
 }

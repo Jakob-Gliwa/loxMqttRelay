@@ -91,7 +91,9 @@ pub(crate) fn number_value(text: &str) -> Option<Cow<'_, str>> {
     let parsed: f64 = text.parse().ok()?;
     // Number::from_f64 rejects inf/NaN and is the very serializer the DOM path
     // uses, so the rendering cannot drift apart.
-    Some(Cow::Owned(serde_json::Number::from_f64(parsed)?.to_string()))
+    Some(Cow::Owned(
+        serde_json::Number::from_f64(parsed)?.to_string(),
+    ))
 }
 
 /// `topic.replace('/', "_").replace('%', "_")` in one pass and one allocation.

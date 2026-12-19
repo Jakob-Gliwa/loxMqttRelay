@@ -22,10 +22,10 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::mqtt::{MqttShared, status_topic_for};
-use crate::process::MqttTopics;
 use crate::config::AppConfig;
 use crate::error::RelayError;
+use crate::mqtt::{MqttShared, status_topic_for};
+use crate::process::MqttTopics;
 use crate::util::{is_space, lock_recover, loggable, strip_space};
 
 /// Upper bound for the "warn once per sender" bookkeeping, so a flood of
@@ -1451,7 +1451,10 @@ mod tests {
         assert_eq!(resolve_host("2606:4700::1"), HashSet::new());
         assert_eq!(resolve_host("::1"), HashSet::new());
         // A resolvable IPv4 address is unaffected.
-        assert_eq!(resolve_host("192.168.1.10"), HashSet::from([ip("192.168.1.10")]));
+        assert_eq!(
+            resolve_host("192.168.1.10"),
+            HashSet::from([ip("192.168.1.10")])
+        );
     }
 
     #[test]
@@ -1471,7 +1474,13 @@ mod tests {
             assert!(is_non_public(ip(address)), "{address} should be non-public");
         }
 
-        for address in ["84.1.2.3", "8.8.8.8", "172.32.0.1", "192.0.0.9", "2606:4700::1"] {
+        for address in [
+            "84.1.2.3",
+            "8.8.8.8",
+            "172.32.0.1",
+            "192.0.0.9",
+            "2606:4700::1",
+        ] {
             assert!(!is_non_public(ip(address)), "{address} should be public");
         }
     }
@@ -1699,13 +1708,19 @@ mod tests {
             }
         };
 
-        assert!(line.starts_with("WARN "), "must be visible by default: {line}");
+        assert!(
+            line.starts_with("WARN "),
+            "must be visible by default: {line}"
+        );
         for expected in [
             "192.168.1.10:4711",
             "broker not connected",
             "'home/status'='online'",
         ] {
-            assert!(line.contains(expected), "{expected:?} missing from {line:?}");
+            assert!(
+                line.contains(expected),
+                "{expected:?} missing from {line:?}"
+            );
         }
 
         // And exactly once: the loss used to be announced by the publish and
@@ -1857,11 +1872,16 @@ mod tests {
         start_with(server.start_params()).await.expect("bound");
         stop_with(server.signal_stop()).await;
 
-        start_with(server.start_params()).await.expect("bound again");
+        start_with(server.start_params())
+            .await
+            .expect("bound again");
         // The failure this guards against is the loop ending on its own right
         // after the bind, so give it the chance to before looking.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(port_is_taken(port), "the second run ended on a stale permit");
+        assert!(
+            port_is_taken(port),
+            "the second run ended on a stale permit"
+        );
 
         stop_with(server.signal_stop()).await;
     }
@@ -1892,9 +1912,7 @@ mod tests {
         let port = free_port();
         let _squatter = std::net::UdpSocket::bind(("0.0.0.0", port)).expect("the port");
 
-        let error = start_with(listener(port).start_params())
-            .await
-            .unwrap_err();
+        let error = start_with(listener(port).start_params()).await.unwrap_err();
         assert!(error.to_string().contains("cannot bind"), "{error}");
     }
 }

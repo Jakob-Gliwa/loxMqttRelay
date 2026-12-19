@@ -233,7 +233,10 @@ mod tests {
         assert_eq!(payload, &harness.config.safe_json());
 
         let text = String::from_utf8(payload.clone()).expect("utf-8");
-        assert!(!text.contains("hunter2"), "the password was published: {text}");
+        assert!(
+            !text.contains("hunter2"),
+            "the password was published: {text}"
+        );
         assert!(!text.contains("someone"), "the user was published: {text}");
         assert!(text.contains("\"host\":\"localhost\""), "{text}");
     }
@@ -269,7 +272,10 @@ mod tests {
                 expected,
                 "{kind:?}"
             );
-            assert!(harness.restart_requested(), "{kind:?} did not ask to restart");
+            assert!(
+                harness.restart_requested(),
+                "{kind:?} did not ask to restart"
+            );
         }
     }
 
@@ -361,7 +367,10 @@ mod tests {
         harness.dispatch(ControlTopic::MiniserverStartup, b"");
 
         assert!(harness.resync_requested());
-        assert!(!harness.stop_requested(), "a startup event is not a restart");
+        assert!(
+            !harness.stop_requested(),
+            "a startup event is not a restart"
+        );
     }
 
     #[test]
@@ -374,5 +383,4 @@ mod tests {
 
         assert!(!harness.resync_requested());
     }
-
 }

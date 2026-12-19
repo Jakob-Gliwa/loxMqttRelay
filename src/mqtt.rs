@@ -30,8 +30,8 @@ use mqtt_glide::{
 use tokio::sync::{Notify, mpsc};
 
 use crate::config::AppConfig;
-use crate::error::RelayError;
 use crate::control::ControlSink;
+use crate::error::RelayError;
 use crate::miniserver::LoxEgress;
 use crate::process::Core;
 use crate::util::{lock_recover, loggable, loggable_bytes};
@@ -82,7 +82,8 @@ impl RelayReconnect {
 
 impl ReconnectPolicy for RelayReconnect {
     fn delay_after(&self, outcome: &ConnectionOutcome, ctx: &ReconnectContext) -> Option<Duration> {
-        if matches!(outcome, ConnectionOutcome::Auth(_)) && ctx.same_in_row >= AUTH_FAILURE_THRESHOLD
+        if matches!(outcome, ConnectionOutcome::Auth(_))
+            && ctx.same_in_row >= AUTH_FAILURE_THRESHOLD
         {
             return Some(MAX_AUTH_BACKOFF);
         }
@@ -646,7 +647,6 @@ async fn ingress_worker(
     info!("MQTT ingress worker stopped");
 }
 
-
 /// The topic the relay reports its own state on.
 ///
 /// A function because the UDP listener needs it too: it is one of the topics a
@@ -714,8 +714,7 @@ pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError
 
     let receive_maximum = NonZeroU16::new(u16::try_from(INBOUND_CAPACITY).unwrap_or(u16::MAX))
         .expect("non-zero receive maximum");
-    let command_capacity =
-        NonZeroUsize::new(COMMAND_CAPACITY).expect("non-zero command capacity");
+    let command_capacity = NonZeroUsize::new(COMMAND_CAPACITY).expect("non-zero command capacity");
 
     let mut builder = ClientBuilder::new(&url)
         .map_err(|e| RelayError::Mqtt(format!("invalid broker url '{url}': {e}")))?
@@ -774,7 +773,10 @@ pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError
 pub(crate) async fn disconnect_with(shared: Arc<MqttShared>, status_topic: String) {
     if let Some(client) = shared.handle() {
         let farewell = shared.publish_status(&status_topic, STATUS_DISCONNECTING);
-        if tokio::time::timeout(FAREWELL_TIMEOUT, farewell).await.is_err() {
+        if tokio::time::timeout(FAREWELL_TIMEOUT, farewell)
+            .await
+            .is_err()
+        {
             warn!("Timed out announcing the shutdown on the status topic");
         }
         // Bounded by glide's own drain budget; anything still unacknowledged
@@ -898,7 +900,10 @@ mod tests {
     fn an_unreachable_broker_is_retried_within_the_reconnect_delay() {
         assert!(delay(&broker_gone(), 1) <= FIRST_RECONNECT_DELAY);
         for attempt in [5, 50, 5000] {
-            assert!(delay(&broker_gone(), attempt) <= RECONNECT_DELAY, "attempt {attempt}");
+            assert!(
+                delay(&broker_gone(), attempt) <= RECONNECT_DELAY,
+                "attempt {attempt}"
+            );
         }
     }
 
@@ -907,7 +912,10 @@ mod tests {
     #[test]
     fn a_long_streak_of_refused_logins_backs_off() {
         assert!(delay(&refused_login(), AUTH_FAILURE_THRESHOLD - 1) <= RECONNECT_DELAY);
-        assert_eq!(delay(&refused_login(), AUTH_FAILURE_THRESHOLD), MAX_AUTH_BACKOFF);
+        assert_eq!(
+            delay(&refused_login(), AUTH_FAILURE_THRESHOLD),
+            MAX_AUTH_BACKOFF
+        );
         assert_eq!(delay(&refused_login(), 1000), MAX_AUTH_BACKOFF);
     }
 
@@ -957,7 +965,10 @@ mod tests {
                 None,
             )
             .await;
-        assert_eq!(dropped.map(DropReason::as_str), Some("broker not connected"));
+        assert_eq!(
+            dropped.map(DropReason::as_str),
+            Some("broker not connected")
+        );
         assert_eq!(
             shared.take_undelivered(),
             vec![(

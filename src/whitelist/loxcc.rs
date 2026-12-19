@@ -195,12 +195,13 @@ fn zip_entry<'a>(archive: &'a [u8], name: &[u8]) -> Result<Cow<'a, [u8]>, SyncEr
             u32::from_le_bytes(archive[at + 24..at + 28].try_into().unwrap()) as usize;
         let name_len = u16::from_le_bytes(archive[at + 28..at + 30].try_into().unwrap()) as usize;
         let extra_len = u16::from_le_bytes(archive[at + 30..at + 32].try_into().unwrap()) as usize;
-        let comment_len = u16::from_le_bytes(archive[at + 32..at + 34].try_into().unwrap()) as usize;
+        let comment_len =
+            u16::from_le_bytes(archive[at + 32..at + 34].try_into().unwrap()) as usize;
         let local = u32::from_le_bytes(archive[at + 42..at + 46].try_into().unwrap()) as usize;
 
-        let entry_name = archive.get(at + 46..at + 46 + name_len).ok_or_else(|| {
-            SyncError::Archive("the central directory is truncated".to_owned())
-        })?;
+        let entry_name = archive
+            .get(at + 46..at + 46 + name_len)
+            .ok_or_else(|| SyncError::Archive("the central directory is truncated".to_owned()))?;
         if entry_name == name {
             return read_local(archive, local, method, compressed, uncompressed);
         }
@@ -346,7 +347,8 @@ mod tests {
         out
     }
 
-    const XML: &[u8] = b"<ControlList><C Type=\"VirtualInCaption\"><C Title=\"x\"/></C></ControlList>";
+    const XML: &[u8] =
+        b"<ControlList><C Type=\"VirtualInCaption\"><C Title=\"x\"/></C></ControlList>";
 
     #[test]
     fn a_bare_container_round_trips() {
@@ -420,7 +422,10 @@ mod tests {
         let full = container(XML);
         let cut = &full[..full.len() - 5];
         let error = decompress(cut).unwrap_err().to_string();
-        assert!(error.starts_with("Payload length mismatch: got "), "{error}");
+        assert!(
+            error.starts_with("Payload length mismatch: got "),
+            "{error}"
+        );
     }
 
     #[test]

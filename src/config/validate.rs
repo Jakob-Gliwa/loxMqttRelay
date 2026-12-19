@@ -57,10 +57,7 @@ pub(crate) fn type_mismatch(
         }
         FieldKind::Bool => match value {
             CfgValue::Bool(_) => None,
-            other => Some(format!(
-                "'{name}' expects bool, got {}",
-                other.type_name()
-            )),
+            other => Some(format!("'{name}' expects bool, got {}", other.type_name())),
         },
         FieldKind::Int => match value {
             CfgValue::Int(_) => None,
@@ -107,12 +104,14 @@ pub(crate) fn value_problem(name: &str, checks: &[Check], value: &CfgValue) -> O
                         LOG_LEVELS.join(", ")
                     )
                 }),
-            Check::NonBlankTopic => value
-                .as_str()
-                .filter(|s| strip_space(s).is_empty())
-                .map(|_| {
-                    "'base_topic' cannot be empty - it prefixes every control topic".to_owned()
-                }),
+            Check::NonBlankTopic => {
+                value
+                    .as_str()
+                    .filter(|s| strip_space(s).is_empty())
+                    .map(|_| {
+                        "'base_topic' cannot be empty - it prefixes every control topic".to_owned()
+                    })
+            }
             Check::NonBlank => value
                 .as_str()
                 .filter(|s| strip_space(s).is_empty())

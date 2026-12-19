@@ -36,7 +36,10 @@ fn main() {
 
     loxmqttrelay::banner::log_runtime_environment(&config.snapshot(), &args.config);
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(e) => {
             error!("Could not start the async runtime: {e}");

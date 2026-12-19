@@ -99,12 +99,7 @@ impl CfgValue {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        CfgValue::List(
-            items
-                .into_iter()
-                .map(|s| CfgValue::Str(s.into()))
-                .collect(),
-        )
+        CfgValue::List(items.into_iter().map(|s| CfgValue::Str(s.into())).collect())
     }
 
     pub(crate) fn from_set(items: &BTreeSet<String>) -> Self {

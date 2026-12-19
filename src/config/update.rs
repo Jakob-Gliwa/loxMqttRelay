@@ -95,7 +95,11 @@ fn merge_list(current: &[String], incoming: Vec<String>, mode: ListMode) -> Vec<
     }
 }
 
-fn merge_set(current: &BTreeSet<String>, incoming: Vec<String>, mode: ListMode) -> BTreeSet<String> {
+fn merge_set(
+    current: &BTreeSet<String>,
+    incoming: Vec<String>,
+    mode: ListMode,
+) -> BTreeSet<String> {
     match mode {
         ListMode::Set => incoming.into_iter().collect(),
         ListMode::Add => current.iter().cloned().chain(incoming).collect(),

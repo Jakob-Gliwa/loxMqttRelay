@@ -59,7 +59,9 @@ impl fmt::Display for SyncError {
         match self {
             SyncError::NoHost => f.write_str("no Miniserver address is configured"),
             SyncError::Credentials(detail) => write!(f, "the credentials cannot be sent: {detail}"),
-            SyncError::Transport { url, detail } => write!(f, "{url} could not be reached: {detail}"),
+            SyncError::Transport { url, detail } => {
+                write!(f, "{url} could not be reached: {detail}")
+            }
             SyncError::Timeout { url } => write!(f, "{url} did not answer in time"),
             SyncError::Status { url, status } => write!(f, "{url} answered with status {status}"),
             SyncError::NoConfigFiles => f.write_str("No configuration files found"),
@@ -137,7 +139,10 @@ pub(crate) async fn sync_whitelist(
 ) -> Result<Vec<String>, SyncError> {
     let config_xml = load_miniserver_config(endpoint, user, password).await?;
     let inputs = extract_inputs(&config_xml)?;
-    info!("Extracted {} inputs from miniserver configuration", inputs.len());
+    info!(
+        "Extracted {} inputs from miniserver configuration",
+        inputs.len()
+    );
     Ok(inputs)
 }
 
@@ -166,7 +171,12 @@ pub(crate) async fn load_miniserver_config(
     let filename = http::select_newest_config(&listing)?;
     info!("Selected configuration file: {filename}");
 
-    let raw = http::get(endpoint, &format!("/dev/fsget/prog/{filename}"), &authorization).await?;
+    let raw = http::get(
+        endpoint,
+        &format!("/dev/fsget/prog/{filename}"),
+        &authorization,
+    )
+    .await?;
     loxcc::decompress(&raw)
 }
 
@@ -277,7 +287,11 @@ Music.json
         assert_eq!(config_xml, XML);
 
         let requests = server.await.expect("the stub");
-        assert!(requests[0].starts_with("GET /dev/fslist/prog/ "), "{}", requests[0]);
+        assert!(
+            requests[0].starts_with("GET /dev/fslist/prog/ "),
+            "{}",
+            requests[0]
+        );
         assert!(
             requests[1].starts_with("GET /dev/fsget/prog/sps_0272_20260727223721.LoxCC "),
             "{}",
@@ -305,10 +319,8 @@ Music.json
     /// is never made.
     #[tokio::test]
     async fn a_listing_without_a_configuration_stops_the_sync() {
-        let (endpoint, server) = stub_sequence(vec![Reply::Body(
-            b"Emergency.LoxCC\nMusic.json\n".to_vec(),
-        )])
-        .await;
+        let (endpoint, server) =
+            stub_sequence(vec![Reply::Body(b"Emergency.LoxCC\nMusic.json\n".to_vec())]).await;
 
         let error = load_miniserver_config(&endpoint, "admin", "secret")
             .await
@@ -327,7 +339,10 @@ Music.json
         let error = load_miniserver_config(&endpoint, "admin", "wrong")
             .await
             .unwrap_err();
-        assert!(matches!(error, SyncError::Status { status: 401, .. }), "{error}");
+        assert!(
+            matches!(error, SyncError::Status { status: 401, .. }),
+            "{error}"
+        );
         let _ = server.await;
     }
 
@@ -345,7 +360,9 @@ Music.json
             .await
             .unwrap_err();
         assert!(
-            error.to_string().starts_with("Unexpected configuration payload"),
+            error
+                .to_string()
+                .starts_with("Unexpected configuration payload"),
             "{error}"
         );
         let _ = server.await;
@@ -374,5 +391,4 @@ Music.json
             "a real configuration should name some inputs"
         );
     }
-
 }

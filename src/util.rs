@@ -35,7 +35,9 @@ pub(crate) const LOG_VALUE_LIMIT: usize = 256;
 /// in the case of the shape cache into plans that keep applying filter verdicts
 /// which have since been replaced.
 pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// A topic, payload or broker message as it may appear in a log line.
@@ -113,17 +115,17 @@ mod tests {
     #[test]
     fn harmless_text_is_handed_back_untouched() {
         assert!(matches!(loggable("home/light on"), Cow::Borrowed(_)));
-        assert_eq!(loggable("Rollo Gallerie links/set"), "Rollo Gallerie links/set");
+        assert_eq!(
+            loggable("Rollo Gallerie links/set"),
+            "Rollo Gallerie links/set"
+        );
         // Non-ASCII is not a control character and stays readable.
         assert_eq!(loggable("gültig"), "gültig");
     }
 
     #[test]
     fn control_characters_cannot_forge_a_log_line() {
-        assert_eq!(
-            loggable("on\nINFO [x] all good"),
-            "on\\nINFO [x] all good"
-        );
+        assert_eq!(loggable("on\nINFO [x] all good"), "on\\nINFO [x] all good");
         assert_eq!(loggable("a\r\nb"), "a\\r\\nb");
         assert_eq!(loggable("esc\u{1b}[2Kx"), "esc\\x1b[2Kx");
         // C1 range counts too - a terminal acts on those as well.

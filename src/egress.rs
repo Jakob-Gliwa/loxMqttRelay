@@ -53,11 +53,8 @@ pub(crate) trait Egress: Send + Sync + 'static {
     fn connected(&self) -> bool;
 
     /// Put one value on the wire under its Miniserver input name.
-    fn send(
-        &self,
-        uuid: &str,
-        value: &str,
-    ) -> impl Future<Output = Result<(), EgressError>> + Send;
+    fn send(&self, uuid: &str, value: &str)
+    -> impl Future<Output = Result<(), EgressError>> + Send;
 }
 
 /// An egress that keeps what it was handed, for the tests.
@@ -108,7 +105,10 @@ impl Egress for RecordingEgress {
         if !self.connected() {
             return Err(EgressError::NotConnected);
         }
-        if crate::util::lock_recover(&self.failing).iter().any(|f| f == uuid) {
+        if crate::util::lock_recover(&self.failing)
+            .iter()
+            .any(|f| f == uuid)
+        {
             return Err(EgressError::Failed(format!("refused '{uuid}'")));
         }
         crate::util::lock_recover(&self.sent).push((uuid.to_string(), value.to_string()));

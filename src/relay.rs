@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use log::{debug, error, info, warn};
 use tokio::sync::watch;
 
-use crate::config::{ConfigSection, ConfigStore, ListMode};
 use crate::config::value::CfgValue;
+use crate::config::{ConfigSection, ConfigStore, ListMode};
 use crate::control::{ControlSink, NativeControlSink};
 use crate::error::RelayError;
 use crate::miniserver::{LoxEgress, MiniserverClient};
@@ -121,10 +121,7 @@ impl Relay {
 
         info!("MQTT Relay started");
         let _ = stop_rx.wait_for(Option::is_some).await;
-        let restart = stop_rx
-            .borrow()
-            .as_ref()
-            .is_some_and(|stop| stop.restart);
+        let restart = stop_rx.borrow().as_ref().is_some_and(|stop| stop.restart);
 
         worker.abort();
         self.shutdown().await;
@@ -311,7 +308,12 @@ impl Relay {
             "Shape cache: {} plan(s) held, {} built, {} message(s) replayed, {} fell back to the \
              DOM route ({} of those held back), {} document(s) no plan could be built for, {} \
              topic(s) currently held back",
-            m.plans, m.learns, m.hits, m.dom_fallbacks, m.negative_skips, m.learn_failures,
+            m.plans,
+            m.learns,
+            m.hits,
+            m.dom_fallbacks,
+            m.negative_skips,
+            m.learn_failures,
             m.unplannable
         );
     }
@@ -326,7 +328,10 @@ impl Relay {
         use tokio::signal::unix::{SignalKind, signal};
 
         let signals = self.signals.clone();
-        match (signal(SignalKind::interrupt()), signal(SignalKind::terminate())) {
+        match (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) {
             (Ok(mut interrupt), Ok(mut terminate)) => {
                 tokio::spawn(async move {
                     tokio::select! {

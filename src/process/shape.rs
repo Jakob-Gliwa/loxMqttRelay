@@ -214,8 +214,13 @@ impl ShapeStore {
             record.strikes = record.strikes.saturating_add(1);
             return;
         }
-        self.unplannable
-            .put(topic.to_string(), Refusals { strikes: 1, skipped: 0 });
+        self.unplannable.put(
+            topic.to_string(),
+            Refusals {
+                strikes: 1,
+                skipped: 0,
+            },
+        );
     }
 }
 
@@ -700,8 +705,7 @@ mod tests {
 
     #[test]
     fn nested_containers_are_planned_through() {
-        let shape =
-            learn(&EmitAll, "dev/x", r#"{"a":{"b":[1,2]}}"#).expect("plannable");
+        let shape = learn(&EmitAll, "dev/x", r#"{"a":{"b":[1,2]}}"#).expect("plannable");
         assert_eq!(
             replay(&shape, r#"{"a":{"b":[3,4]}}"#),
             Some(vec![

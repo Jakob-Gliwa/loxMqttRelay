@@ -259,7 +259,10 @@ Music.json
 
     #[test]
     fn credentials_are_encoded_as_latin1() {
-        assert_eq!(basic_auth("admin", "secret").unwrap(), "Basic YWRtaW46c2VjcmV0");
+        assert_eq!(
+            basic_auth("admin", "secret").unwrap(),
+            "Basic YWRtaW46c2VjcmV0"
+        );
         // latin-1: 'ü' is one byte, 0xFC.
         let header = basic_auth("u", "ü").unwrap();
         let raw = base64::engine::general_purpose::STANDARD
@@ -280,7 +283,10 @@ Music.json
 
     pub(in crate::whitelist) enum Reply {
         Body(Vec<u8>),
-        #[allow(dead_code, reason = "a reply shape kept for tests that need an error status")]
+        #[allow(
+            dead_code,
+            reason = "a reply shape kept for tests that need an error status"
+        )]
         Status(u16),
         /// Accept the connection and never answer.
         Silent,
@@ -327,15 +333,12 @@ Music.json
                         tokio::time::sleep(Duration::from_secs(30)).await;
                     }
                     Reply::Status(status) => {
-                        let head =
-                            format!("HTTP/1.1 {status} Nope\r\nContent-Length: 0\r\n\r\n");
+                        let head = format!("HTTP/1.1 {status} Nope\r\nContent-Length: 0\r\n\r\n");
                         let _ = socket.write_all(head.as_bytes()).await;
                     }
                     Reply::Body(body) => {
-                        let head = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                            body.len()
-                        );
+                        let head =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
                         let _ = socket.write_all(head.as_bytes()).await;
                         let _ = socket.write_all(&body).await;
                     }
@@ -386,7 +389,10 @@ Music.json
         let error = get(&endpoint, "/dev/fslist/prog/", "Basic x")
             .await
             .unwrap_err();
-        assert!(matches!(error, SyncError::Status { status: 401, .. }), "{error}");
+        assert!(
+            matches!(error, SyncError::Status { status: 401, .. }),
+            "{error}"
+        );
         server.await.expect("the stub");
     }
 

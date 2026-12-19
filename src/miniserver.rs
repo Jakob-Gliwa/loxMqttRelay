@@ -16,12 +16,14 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use log::{debug, info, warn};
-use loxwebsocket::{ClientEvent, ConnState, ConnectConfig, Error as LoxError, LoxClient, LoxHandler, TlsMode};
+use loxwebsocket::{
+    ClientEvent, ConnState, ConnectConfig, Error as LoxError, LoxClient, LoxHandler, TlsMode,
+};
 use tokio::sync::mpsc;
 
 use crate::config::AppConfig;
-use crate::error::RelayError;
 use crate::egress::{Egress, EgressError};
+use crate::error::RelayError;
 use crate::util::{lock_recover, loggable};
 
 /// How many controls may be in flight towards the writer.
@@ -382,7 +384,10 @@ mod tests {
         // needs.
         let lost = shared.take_undelivered();
         assert_eq!(lost.len(), UNDELIVERED_RING);
-        assert_eq!(lost[lost.len() - 1].1, (UNDELIVERED_RING * 3 - 1).to_string());
+        assert_eq!(
+            lost[lost.len() - 1].1,
+            (UNDELIVERED_RING * 3 - 1).to_string()
+        );
     }
 
     /// The whitelist resync is not free - it downloads the whole Miniserver

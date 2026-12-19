@@ -33,8 +33,8 @@ mod tests;
 use schema::{FieldSpec, fields_of};
 use value::CfgValue;
 
-pub(crate) use update::ListMode;
 pub use schema::ConfigSection;
+pub(crate) use update::ListMode;
 
 // ---------------------------------------------------------------------------
 // The model
@@ -405,7 +405,10 @@ impl ConfigStore {
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) => {
-                error!("Invalid configuration: {} cannot be read: {e}", path.display());
+                error!(
+                    "Invalid configuration: {} cannot be read: {e}",
+                    path.display()
+                );
                 return Err(refuse(&path, 1));
             }
         };
@@ -416,7 +419,10 @@ impl ConfigStore {
                 // A stray bracket is the commonest way to break this file, so
                 // it gets the same treatment as an unusable value: named, with
                 // the path, and refused before anything connects.
-                error!("Invalid configuration: {} is not valid TOML: {e}", path.display());
+                error!(
+                    "Invalid configuration: {} is not valid TOML: {e}",
+                    path.display()
+                );
                 return Err(refuse(&path, 1));
             }
         };
