@@ -553,6 +553,32 @@ impl ConfigStore {
         true
     }
 
+    /// Keep the key of the Miniserver's last fully verified certificate, so
+    /// an expired one can later be held against it.
+    ///
+    /// Only under the Loxone Cloud modes: `pinned` reads the same field as
+    /// the operator's own pin, which the relay must never write.
+    pub(crate) fn remember_miniserver_key(&self, key: &str) -> bool {
+        {
+            let mut config = self.write();
+            let miniserver = &mut config.miniserver;
+            let mode = crate::util::strip_space(&miniserver.miniserver_tls).to_ascii_lowercase();
+            if !matches!(
+                mode.as_str(),
+                "auto" | "loxonecloud" | "loxonecloud-offline"
+            ) {
+                return false;
+            }
+            let held = miniserver.cert_sha256().and_then(parse_sha256);
+            if held.is_some() && held == parse_sha256(key) {
+                return false;
+            }
+            miniserver.miniserver_cert_sha256 = Some(key.to_owned());
+        }
+        self.save();
+        true
+    }
+
     /// Write the configuration out, reporting rather than raising on failure.
     ///
     /// A relay that cannot save is still a relay that works; it just loses the

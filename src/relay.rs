@@ -105,6 +105,9 @@ impl Relay {
             async move {
                 loop {
                     signals.resync_requested().await;
+                    // A resync follows a reconnect, and a reconnect is where
+                    // a renewed certificate with a new key shows up.
+                    relay.remember_miniserver_key();
                     relay.handle_miniserver_sync().await;
                 }
             }
@@ -138,6 +141,7 @@ impl Relay {
         )
         .await?;
         self.remember_miniserver_serial();
+        self.remember_miniserver_key();
 
         self.handle_miniserver_sync().await;
 
@@ -192,6 +196,23 @@ impl Relay {
                 "Learned the Miniserver serial {serial} from its certificate and saved it as \
                  'miniserver_serial'. Compare it with the serial on the device or in Loxone \
                  Config: from now on only that Miniserver is accepted"
+            );
+        }
+    }
+
+    /// Write the key of the certificate that just passed to the file.
+    ///
+    /// `loxonecloud-offline` holds an expired certificate against it, so it has
+    /// to be on disk before the Miniserver loses its internet access, and has
+    /// to follow a renewal that changed the key.
+    fn remember_miniserver_key(&self) {
+        let Some(key) = self.miniserver.shared().miniserver_key() else {
+            return;
+        };
+        if self.config.remember_miniserver_key(&key) {
+            info!(
+                "Saved the key of the Miniserver's verified certificate as \
+                 'miniserver_cert_sha256' ({key})"
             );
         }
     }

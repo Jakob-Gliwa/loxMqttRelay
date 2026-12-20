@@ -978,9 +978,9 @@ dependencies = [
 
 [[package]]
 name = "loxwebsocket"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "812106889a8c24c5b4cda45e417076f0552a7245977f5b4d68f98b4b93c41073"
+checksum = "795ed6bb8c1f1eec63739477d241ba097ec20cc9817502c53ba1bf382068637d"
 dependencies = [
  "aes",
  "base64 0.23.1",

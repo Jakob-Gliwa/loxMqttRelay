@@ -588,7 +588,7 @@ miniserver_ip = "192.168.X.X"
 miniserver_port = 443
 miniserver_tls = "loxonecloud"
 miniserver_serial = ""          # learned on the first connection, then enforced
-miniserver_cert_sha256 = ""     # only for miniserver_tls = "pinned"
+miniserver_cert_sha256 = ""     # the pin for "pinned"; otherwise written by the relay
 miniserver_user = "your-user"
 miniserver_pass = "your-password"
 ```
@@ -598,6 +598,7 @@ miniserver_pass = "your-password"
 | mode | for | what is checked |
 |---|---|---|
 | `loxonecloud` | a Generation 2 Miniserver reached by IP - the usual case | the public chain, and the name `*.<serial>.dyndns.loxonecloud.com` against `miniserver_serial` |
+| `loxonecloud-offline` | a Generation 2 Miniserver kept without internet access | as `loxonecloud`, and an expired certificate passes with the one key in `miniserver_cert_sha256` |
 | `webpki` | a certificate uploaded in Loxone Config that a public CA issued | the public chain, and the name against `miniserver_ip`, which then has to be that name |
 | `pinned` | a certificate you uploaded in Loxone Config that no public CA vouches for | only the public key, against `miniserver_cert_sha256`; issuer and expiry do not matter |
 | `off` | a Generation 1 Miniserver without TLS | nothing - plain `ws://`/`http://` |
@@ -616,6 +617,31 @@ yourself (twelve hex digits; `:` and `-` are ignored). The Miniserver renews its
 certificate through `ca.loxonecloud.com`; without internet access it expires,
 and the relay refuses to connect and says so. The host running the relay needs a
 correct clock.
+
+Each time a certificate passes, the relay writes the fingerprint of its key to
+`miniserver_cert_sha256`. Nothing checks against it while the certificate is
+valid; it is there for the day it is not.
+
+**`loxonecloud-offline`.** A Miniserver without internet access cannot renew,
+so after at most 90 days its certificate is expired for good. This mode checks
+everything `loxonecloud` does and then accepts the expired certificate anyway -
+but only if its key is the one in `miniserver_cert_sha256`, the key of the last
+certificate that passed in full. An expired certificate with any other key is
+refused, and each acceptance is logged as a warning.
+
+If the relay never saw the certificate while it was valid, the field is empty.
+Then the first expired certificate with the right chain and serial is accepted
+once and its key written down; from there on only that key passes. For that
+first contact enter `miniserver_serial` yourself, from the device or Loxone
+Config, so that it cannot be another Miniserver answering.
+
+What this gives up is the expiry date: a key that was copied off the Miniserver
+stays good for as long as this mode is set. Use it only for a Miniserver that is
+offline on purpose, and go back to `loxonecloud` when it is not. If the relay
+refuses an expired certificate in this mode, the key is not the one on file -
+which is what an attack looks like. Clear `miniserver_cert_sha256` only if you
+know why the key changed, for instance after the Miniserver was replaced or
+reset.
 
 **`pinned`.** For a certificate of your own that no public CA issued, pin its
 key. Take the fingerprint from the certificate file you uploaded in Loxone
@@ -647,7 +673,7 @@ http deliberately. A later release will stop falling back to plain http under
 `auto`.
 
 Settings that contradict each other - `pinned` without a fingerprint, a
-fingerprint under another mode, a TLS mode on port 80 - stop the relay at
+fingerprint under `webpki` or `off`, a TLS mode on port 80 - stop the relay at
 startup with what to change.
 
 The connection is opened during startup, and its loss is what triggers the

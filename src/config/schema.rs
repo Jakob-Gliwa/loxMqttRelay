@@ -127,8 +127,14 @@ pub(crate) enum Check {
 }
 
 /// How the Miniserver connection is secured; see `miniserver::endpoint`.
-pub(crate) const MINISERVER_TLS_MODES: [&str; 5] =
-    ["auto", "loxonecloud", "webpki", "pinned", "off"];
+pub(crate) const MINISERVER_TLS_MODES: [&str; 6] = [
+    "auto",
+    "loxonecloud",
+    "loxonecloud-offline",
+    "webpki",
+    "pinned",
+    "off",
+];
 
 /// One field, and everything about it that is not its value.
 #[derive(Clone, Copy, Debug)]

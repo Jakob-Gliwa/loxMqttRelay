@@ -450,6 +450,41 @@ fn a_learned_serial_is_saved_once_and_never_replaces_one() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The verified key follows the certificate under the Loxone Cloud modes, is
+/// written only when it changes, and never touches the operator's own pin.
+#[test]
+fn a_verified_key_is_saved_when_it_changes_but_never_over_a_pin() {
+    let dir = tempdir("verified-key");
+    let file = dir.join("config.toml");
+    let first = "ab".repeat(32);
+    let renewed = "cd".repeat(32);
+    let store = ConfigStore::new(&file, AppConfig::default());
+
+    assert!(store.remember_miniserver_key(&first));
+    let saved = fs::read_to_string(&file).expect("written");
+    assert!(saved.contains(&format!("miniserver_cert_sha256 = \"{first}\"")));
+    // The same key again, however it is spelled, is not a change.
+    assert!(!store.remember_miniserver_key(&first.to_uppercase()));
+    assert_eq!(fs::read_to_string(&file).expect("written"), saved);
+    // A renewal that brought a new key replaces it.
+    assert!(store.remember_miniserver_key(&renewed));
+    assert_eq!(
+        store.snapshot().miniserver.cert_sha256(),
+        Some(renewed.as_str())
+    );
+
+    let mut pinned = AppConfig::default();
+    pinned.miniserver.miniserver_tls = "pinned".to_owned();
+    pinned.miniserver.miniserver_cert_sha256 = Some(first.clone());
+    let store = ConfigStore::new(&file, pinned);
+    assert!(!store.remember_miniserver_key(&renewed));
+    assert_eq!(
+        store.snapshot().miniserver.cert_sha256(),
+        Some(first.as_str())
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A refused batch changes nothing at all, not even the fields before the bad
 /// one.
 #[test]

@@ -17,7 +17,8 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 use log::{debug, info, warn};
 use loxwebsocket::{
-    ClientEvent, ConnState, ConnectConfig, Error as LoxError, LoxClient, LoxHandler, TlsMode,
+    ClientEvent, ConnState, ConnectConfig, Error as LoxError, ExpiredCertificates, LoxClient,
+    LoxHandler, LoxoneCloudOptions, TlsMode,
 };
 use tokio::sync::mpsc;
 
@@ -155,6 +156,13 @@ impl MsShared {
         self.client.load_full()?.miniserver_serial()
     }
 
+    /// The fingerprint of the key in the last certificate that passed the
+    /// Loxone Cloud check, as hex. `None` in every other mode.
+    pub(crate) fn miniserver_key(&self) -> Option<String> {
+        let key = self.client.load_full()?.miniserver_spki()?;
+        Some(key.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
     /// Wind the session down, killing its token on the way out.
     ///
     /// `LoxClient::stop` consumes the client, which is the only way the
@@ -289,9 +297,14 @@ struct Endpoint {
 ///   [`Relay`](crate::Relay) writes it to the file so that happens once.
 /// * `webpki` - a certificate uploaded in Loxone Config that a public root
 ///   vouches for, with `miniserver_ip` the name it was issued for.
+/// * `loxonecloud-offline` - as `loxonecloud`, for a Miniserver without
+///   internet access, which cannot renew its certificate: an expired one is
+///   accepted, but only with the key in `miniserver_cert_sha256`. The relay
+///   writes that key itself, from the last certificate that passed in full -
+///   or, when there is none yet, from the first expired one, once.
 /// * `pinned` - the public key in `miniserver_cert_sha256` and nothing else, so
-///   neither the issuer nor the expiry matters: for a Miniserver without
-///   internet access, which cannot renew its certificate.
+///   neither the issuer nor the expiry matters: for a certificate the operator
+///   uploaded that no public root vouches for.
 /// * `off` - plain http, for a Miniserver without TLS.
 /// * `auto`, the default - `loxonecloud` on 443 and plain http elsewhere, which
 ///   is what a configuration from before TLS meant by its port.
@@ -308,12 +321,25 @@ fn endpoint(ip: &str, miniserver: &MiniserverConfig) -> Result<Endpoint, RelayEr
     };
     let mode = crate::util::strip_space(&miniserver.miniserver_tls).to_ascii_lowercase();
 
-    if miniserver.cert_sha256().is_some() && mode != "pinned" {
-        return refuse(format!(
-            "'miniserver_cert_sha256' is set but 'miniserver_tls' is '{mode}'; set \
-             'miniserver_tls = \"pinned\"' to use it, or clear it"
-        ));
-    }
+    // Under `loxonecloud` the fingerprint is the key the relay remembered, so
+    // it belongs there too; `webpki` and `off` have no use for one.
+    let fingerprint = match miniserver.cert_sha256() {
+        None => None,
+        Some(_) if matches!(mode.as_str(), "webpki" | "off") || (mode == "auto" && port != 443) => {
+            return refuse(format!(
+                "'miniserver_cert_sha256' is set but 'miniserver_tls' is '{mode}', which does \
+                 not use it; clear it"
+            ));
+        }
+        Some(text) => match crate::config::parse_sha256(text) {
+            Some(fingerprint) => Some(fingerprint),
+            None => {
+                return refuse(format!(
+                    "'miniserver_cert_sha256' is not a SHA-256 fingerprint: '{text}'"
+                ));
+            }
+        },
+    };
 
     let plain = |legacy: bool| Endpoint {
         url: match port {
@@ -334,28 +360,33 @@ fn endpoint(ip: &str, miniserver: &MiniserverConfig) -> Result<Endpoint, RelayEr
         plaintext: false,
         legacy: false,
     };
-    let loxone_cloud = || TlsMode::LoxoneCloud {
-        serial: miniserver.serial().map(str::to_owned),
+    let loxone_cloud = |expired: ExpiredCertificates| {
+        let mut options = LoxoneCloudOptions::default().with_expired(expired);
+        if let Some(serial) = miniserver.serial() {
+            options = options.with_serial(serial);
+        }
+        if let Some(known) = fingerprint {
+            options = options.with_known_spki(known);
+        }
+        TlsMode::LoxoneCloud(options)
     };
 
     let endpoint = match mode.as_str() {
-        "auto" if port == 443 => secure(loxone_cloud()),
+        "auto" if port == 443 => secure(loxone_cloud(ExpiredCertificates::Reject)),
         "auto" => plain(true),
         "off" => plain(false),
-        "loxonecloud" => secure(loxone_cloud()),
+        "loxonecloud" => secure(loxone_cloud(ExpiredCertificates::Reject)),
+        // With a key on file only that key passes; without one, the first
+        // expired certificate teaches it and the relay writes it down.
+        "loxonecloud-offline" => secure(loxone_cloud(ExpiredCertificates::KnownKeyOrFirstContact)),
         "webpki" => secure(TlsMode::WebPki),
         "pinned" => {
-            let Some(text) = miniserver.cert_sha256() else {
+            let Some(spki_sha256) = fingerprint else {
                 return refuse(
                     "'miniserver_tls' is 'pinned' but 'miniserver_cert_sha256' is empty; the \
-                     README shows how to read it off the Miniserver"
+                     README shows how to take it from the certificate file you uploaded"
                         .to_owned(),
                 );
-            };
-            let Some(spki_sha256) = crate::config::parse_sha256(text) else {
-                return refuse(format!(
-                    "'miniserver_cert_sha256' is not a SHA-256 fingerprint: '{text}'"
-                ));
             };
             secure(TlsMode::Pinned { spki_sha256 })
         }
@@ -388,7 +419,10 @@ fn explain_connect_error(error: &LoxError) -> String {
     let hint = if lower.contains("expired") || lower.contains("notvalidyet") {
         "the Miniserver's certificate is outside its validity period. It renews it through \
          ca.loxonecloud.com every few months, so check that the Miniserver reaches the \
-         internet and that this host's clock is right"
+         internet and that this host's clock is right. For a Miniserver kept offline on \
+         purpose, 'miniserver_tls = \"loxonecloud-offline\"' accepts the expired certificate \
+         with the key the relay knows; if that mode is already set, the key is not the one \
+         in 'miniserver_cert_sha256' - see the README before clearing it"
     } else if lower.contains("notvalidforname") || lower.contains("not valid for name") {
         "the certificate is not for the configured 'miniserver_serial' (or, with 'webpki', \
          for the name in 'miniserver_ip') - check both. If both are right, something other \
@@ -492,12 +526,12 @@ impl MiniserverClient {
             );
         } else {
             match (&endpoint.tls, miniserver.serial()) {
-                (TlsMode::LoxoneCloud { .. }, Some(serial)) => info!(
+                (TlsMode::LoxoneCloud(_), Some(serial)) => info!(
                     "Miniserver websocket configured for {}, certificate checked against serial \
                      {serial}",
                     endpoint.url
                 ),
-                (TlsMode::LoxoneCloud { .. }, None) => info!(
+                (TlsMode::LoxoneCloud(_), None) => info!(
                     "Miniserver websocket configured for {}; the serial is learned from its \
                      certificate on this first connection and saved",
                     endpoint.url
@@ -562,9 +596,9 @@ mod tests {
             endpoint("10.0.0.1", &config).unwrap(),
             Endpoint {
                 url: "https://10.0.0.1".to_owned(),
-                tls: TlsMode::LoxoneCloud {
-                    serial: Some("504F94A00000".to_owned())
-                },
+                tls: TlsMode::LoxoneCloud(
+                    LoxoneCloudOptions::default().with_serial("504F94A00000")
+                ),
                 plaintext: false,
                 legacy: false,
             }
@@ -577,7 +611,26 @@ mod tests {
     fn the_explicit_modes_do_what_they_say() {
         let cloud = endpoint("10.0.0.1", &miniserver(8443, "LoxoneCloud ")).unwrap();
         assert_eq!(cloud.url, "https://10.0.0.1:8443");
-        assert_eq!(cloud.tls, TlsMode::LoxoneCloud { serial: None });
+        assert_eq!(
+            cloud.tls,
+            TlsMode::LoxoneCloud(LoxoneCloudOptions::default())
+        );
+
+        // The remembered key rides along, and only `-offline` lets an expired
+        // certificate through - with that key, or the first one seen without.
+        let mut config = miniserver(443, "loxonecloud");
+        config.miniserver_cert_sha256 = Some(PIN.to_owned());
+        let TlsMode::LoxoneCloud(online) = endpoint("10.0.0.1", &config).unwrap().tls else {
+            panic!("loxonecloud has to stay loxonecloud");
+        };
+        assert_eq!(online.expired, ExpiredCertificates::Reject);
+        assert_eq!(online.known_spki_sha256.map(|k| k[0]), Some(0xab));
+        config.miniserver_tls = "loxonecloud-offline".to_owned();
+        let TlsMode::LoxoneCloud(offline) = endpoint("10.0.0.1", &config).unwrap().tls else {
+            panic!("loxonecloud-offline is a loxonecloud mode");
+        };
+        assert_eq!(offline.expired, ExpiredCertificates::KnownKeyOrFirstContact);
+        assert_eq!(offline.known_spki_sha256, online.known_spki_sha256);
 
         let webpki = endpoint("ms.example", &miniserver(443, "webpki")).unwrap();
         assert_eq!(webpki.url, "https://ms.example");
@@ -601,9 +654,16 @@ mod tests {
     fn contradictory_settings_are_refused() {
         assert!(refusal(&miniserver(443, "pinned")).contains("'miniserver_cert_sha256' is empty"));
 
-        let mut stray = miniserver(443, "loxonecloud");
-        stray.miniserver_cert_sha256 = Some(PIN.to_owned());
-        assert!(refusal(&stray).contains("set 'miniserver_tls = \"pinned\"'"));
+        // A fingerprint is the pin under `pinned` and the remembered key under
+        // the Loxone Cloud modes; nothing else has a use for one.
+        for (port, mode) in [(443, "webpki"), (80, "off"), (80, "auto")] {
+            let mut stray = miniserver(port, mode);
+            stray.miniserver_cert_sha256 = Some(PIN.to_owned());
+            assert!(refusal(&stray).contains("does not use it"), "{mode}");
+        }
+        let mut garbled = miniserver(443, "loxonecloud");
+        garbled.miniserver_cert_sha256 = Some("abc".to_owned());
+        assert!(refusal(&garbled).contains("not a SHA-256 fingerprint"));
 
         assert!(refusal(&miniserver(80, "loxonecloud")).contains("TLS is served on 443"));
     }
@@ -614,7 +674,9 @@ mod tests {
         let explain = |rustls: &str| explain_connect_error(&LoxError::Tls(rustls.to_owned()));
         let expired = explain("TLS handshake: invalid peer certificate: Expired");
         assert!(
-            expired.contains("clock") && !expired.contains("pinned"),
+            expired.contains("clock")
+                && expired.contains("loxonecloud-offline")
+                && !expired.contains("pinned"),
             "{expired}"
         );
         assert!(
