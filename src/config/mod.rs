@@ -607,7 +607,7 @@ impl ConfigStore {
             .ok()
             .and_then(|current| edit_toml(&current, &document))
             .unwrap_or_else(|| render_toml(&document));
-        match fs::write(&self.path, text) {
+        match write_replacing(&self.path, text.as_bytes()) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 // Deliberately no chmod here. Widening the file to 0666 to get
@@ -690,6 +690,54 @@ fn render_toml(document: &[(ConfigSection, Vec<(&'static str, CfgValue)>)]) -> S
         }
     }
     out
+}
+
+/// Replace `target` with `contents` so that a crash leaves the old file or the
+/// new one, never half of it - the file holds both passwords.
+///
+/// Written to a temporary file next to it, synced and renamed over it, with
+/// the mode and, where permitted, the owner carried over. A file that is not
+/// writable is refused before any of that, because a rename would replace it
+/// regardless of its own permissions, and a read-only file is how an operator
+/// says the relay must not change it. Where no temporary file can be made or
+/// renamed - a file bind-mounted on its own, a directory the relay may not
+/// write - the file is written in place instead, as it always was.
+fn write_replacing(target: &Path, contents: &[u8]) -> io::Result<()> {
+    let meta = match fs::metadata(target) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return fs::write(target, contents),
+        Err(e) => return Err(e),
+    };
+    // Opened for writing, not truncated: only the permission is asked.
+    drop(fs::OpenOptions::new().write(true).open(target)?);
+
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.toml".to_owned());
+    let temp = target.with_file_name(format!(".{name}.loxmqttrelay-{}", std::process::id()));
+    let replaced = (|| -> io::Result<()> {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.set_permissions(meta.permissions())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Best effort: only root may hand a file to another owner.
+            let _ = std::os::unix::fs::fchown(&file, Some(meta.uid()), Some(meta.gid()));
+        }
+        file.write_all(contents)?;
+        file.sync_all()?;
+        fs::rename(&temp, target)
+    })();
+    if replaced.is_err() {
+        let _ = fs::remove_file(&temp);
+        return fs::write(target, contents);
+    }
+    Ok(())
 }
 
 /// `current` with the values in `document` written into it, everything else

@@ -556,6 +556,39 @@ subscriptions = [
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A save replaces the file whole, through a temporary file renamed over it,
+/// and keeps its mode: the file holds passwords, and an operator who narrowed
+/// it to 0600 must not find it widened by the umask.
+#[cfg(unix)]
+#[test]
+fn a_save_replaces_the_file_and_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir("replace-keeps-mode");
+    let file = dir.join("config.toml");
+    let store = ConfigStore::new(&file, AppConfig::default());
+    store.save();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    assert!(store.remember_miniserver_serial("504F94A00001"));
+    assert_eq!(
+        fs::metadata(&file).expect("stat").permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        fs::read_to_string(&file)
+            .expect("read")
+            .contains("miniserver_serial = \"504F94A00001\"")
+    );
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .expect("list")
+        .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| name != "config.toml")
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A file that no longer parses is written from scratch, as before.
 #[test]
 fn a_broken_file_is_rewritten_whole() {

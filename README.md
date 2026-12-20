@@ -642,9 +642,10 @@ refused, and each acceptance is logged as a warning.
 
 If the relay never saw the certificate while it was valid, the field is empty.
 Then the first expired certificate with the right chain and serial is accepted
-once and its key written down; from there on only that key passes. For that
-first contact enter `miniserver_serial` yourself, from the device or Loxone
-Config, so that it cannot be another Miniserver answering.
+once and its key written down; from there on only that key passes. That first
+contact needs `miniserver_serial`, from the device or Loxone Config: without a
+serial or a key on file the mode refuses to start, since the first expired
+certificate of any Loxone Miniserver would otherwise be taken.
 
 What this gives up is the expiry date: a key that was copied off the Miniserver
 stays good for as long as this mode is set. Use it only for a Miniserver that is
@@ -692,8 +693,9 @@ plain http. A Generation 1 Miniserver needs `miniserver_tls = "off"` with its
 port; a Miniserver serving TLS on another port needs an explicit mode such as
 `loxonecloud`, which uses `miniserver_port` as given.
 
-Settings that contradict each other - `pinned` without a fingerprint, a
-fingerprint under `webpki` or `off`, a TLS mode on port 80 - stop the relay at
+Settings that contradict each other - `pinned` without a fingerprint,
+`loxonecloud-offline` without a serial or key, a fingerprint under `webpki` or
+`off`, a TLS mode on port 80 - stop the relay at
 startup with what to change.
 
 The connection is opened during startup, and its loss is what triggers the

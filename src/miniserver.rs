@@ -408,6 +408,16 @@ fn endpoint(ip: &str, miniserver: &MiniserverConfig) -> Result<Endpoint, RelayEr
         other => return refuse(format!("'miniserver_tls' '{other}' is not a mode")),
     };
 
+    // Without a serial or a known key, the first expired certificate from any
+    // Loxone Miniserver would teach its own serial and key for good.
+    if mode == "loxonecloud-offline" && miniserver.serial().is_none() && fingerprint.is_none() {
+        return refuse(
+            "'miniserver_tls' is 'loxonecloud-offline' but neither 'miniserver_serial' nor \
+             'miniserver_cert_sha256' is set; enter the serial from the device or Loxone Config"
+                .to_owned(),
+        );
+    }
+
     if !endpoint.plaintext && port == 80 {
         return refuse(format!(
             "'miniserver_tls' is '{mode}' but 'miniserver_port' is 80, which is plain http; \
@@ -542,8 +552,11 @@ impl MiniserverClient {
             );
         }
         if endpoint.plaintext {
-            info!(
-                "Miniserver websocket configured for {} without TLS ('miniserver_tls = \"off\"')",
+            warn!(
+                "Miniserver websocket configured for {} WITHOUT TLS ('miniserver_tls = \"off\"'): \
+                 values and the configuration file cross the network readable, and whoever can \
+                 redirect the traffic can take over the login. Only for a Generation 1 \
+                 Miniserver on a network you trust",
                 endpoint.url
             );
         } else {
@@ -697,6 +710,13 @@ mod tests {
         assert!(refusal(&garbled).contains("not a SHA-256 fingerprint"));
 
         assert!(refusal(&miniserver(80, "loxonecloud")).contains("TLS is served on 443"));
+
+        // Offline without a serial or a key would take the first expired
+        // certificate any Loxone Miniserver presents.
+        assert!(refusal(&miniserver(443, "loxonecloud-offline")).contains("enter the serial"));
+        let mut with_serial = miniserver(443, "loxonecloud-offline");
+        with_serial.miniserver_serial = Some("504F94A00000".to_owned());
+        assert!(endpoint("10.0.0.1", &with_serial).is_ok());
     }
 
     /// The common certificate failures point at their cause.
