@@ -206,6 +206,43 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         checks: &[Check::AckTimeout],
         protected: false,
     },
+    // TLS. Protected: switching it off, or trusting another CA, over MQTT
+    // would hand the broker credentials to whoever can then intercept them.
+    FieldSpec {
+        name: "tls",
+        section: ConfigSection::Broker,
+        kind: FieldKind::Bool,
+        checks: &[],
+        protected: true,
+    },
+    FieldSpec {
+        name: "tls_ca_file",
+        section: ConfigSection::Broker,
+        kind: FieldKind::OptStr,
+        checks: &[],
+        protected: true,
+    },
+    FieldSpec {
+        name: "tls_server_name",
+        section: ConfigSection::Broker,
+        kind: FieldKind::OptStr,
+        checks: &[],
+        protected: true,
+    },
+    FieldSpec {
+        name: "tls_client_cert",
+        section: ConfigSection::Broker,
+        kind: FieldKind::OptStr,
+        checks: &[],
+        protected: true,
+    },
+    FieldSpec {
+        name: "tls_client_key",
+        section: ConfigSection::Broker,
+        kind: FieldKind::OptStr,
+        checks: &[],
+        protected: true,
+    },
     // -- miniserver ---------------------------------------------------------
     FieldSpec {
         name: "miniserver_ip",

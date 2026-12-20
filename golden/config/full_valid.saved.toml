@@ -10,6 +10,11 @@ user = "u"
 password = "p"
 client_id = "loxmqttrelay"
 ack_timeout = 5
+tls = false
+tls_ca_file = ""
+tls_server_name = ""
+tls_client_cert = ""
+tls_client_key = ""
 
 [miniserver]
 miniserver_ip = "192.168.1.10"

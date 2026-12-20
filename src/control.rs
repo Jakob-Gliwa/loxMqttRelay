@@ -300,6 +300,11 @@ mod tests {
             // Protected: another host would be authenticated against with these
             // credentials after the restart.
             br#"{"host": "evil.example"}"#.as_slice(),
+            // Protected: turning TLS off, or trusting another CA, would expose
+            // the broker credentials to whoever can then intercept them.
+            br#"{"tls": false}"#.as_slice(),
+            br#"{"tls_ca_file": "/tmp/attacker-ca.pem"}"#.as_slice(),
+            br#"{"tls_server_name": "evil.example"}"#.as_slice(),
             // Protected: each of these widens who may reach the Miniserver.
             br#"{"topic_whitelist": ["any_input"]}"#.as_slice(),
             br#"{"sync_with_miniserver": false}"#.as_slice(),

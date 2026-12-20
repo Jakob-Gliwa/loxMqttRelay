@@ -25,7 +25,7 @@ use mqtt_glide::{
     ClientBuilder, ClientError, ClientId, ConnectionOutcome, InboundMessage, LifecycleHook,
     MqttClient as GlideClient, PublishError, QoS, ReconnectContext, ReconnectPolicy,
     RetainHandling, SessionPhase, StandardReconnectPolicy, StaticCredentials, SubscribeAckReason,
-    Subscription,
+    Subscription, TlsConfig,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -668,6 +668,7 @@ pub struct MqttClient {
     status_topic: String,
     credentials: Option<(String, String)>,
     ack_timeout: Duration,
+    tls: Option<TlsConfig>,
 }
 
 impl MqttClient {
@@ -689,6 +690,7 @@ pub(crate) struct ConnectParams {
     client_id: ClientId,
     credentials: Option<(String, String)>,
     ack_timeout: Duration,
+    tls: Option<TlsConfig>,
     topics: Vec<String>,
     core: Arc<Core<LoxEgress>>,
     control: Arc<dyn ControlSink>,
@@ -704,6 +706,7 @@ pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError
         client_id,
         credentials,
         ack_timeout,
+        tls,
         topics,
         core,
         control,
@@ -725,6 +728,10 @@ pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError
             notify: Arc::clone(&notify),
         })
         .options(move |options| {
+            let options = match tls {
+                Some(tls) => options.tls(tls),
+                None => options,
+            };
             options
                 .client_id(client_id)
                 .keep_alive(KEEP_ALIVE_SECS)
@@ -802,6 +809,7 @@ impl MqttClient {
             client_id: ClientId::from_prefix(&self.client_id_prefix),
             credentials: self.credentials.clone(),
             ack_timeout: self.ack_timeout,
+            tls: self.tls.clone(),
             topics,
             core,
             control,
@@ -813,7 +821,10 @@ impl MqttClient {
     }
 
     /// The client as the relay builds it, from the loaded configuration.
-    pub(crate) fn build(config: &AppConfig) -> Self {
+    ///
+    /// Fails only on a TLS setting that cannot work, so the relay refuses to
+    /// start instead of connecting some other way than the one configured.
+    pub(crate) fn build(config: &AppConfig) -> Result<Self, RelayError> {
         let broker = &config.broker;
         // Glide appends a UUID, so the configured id acts as a prefix. That keeps
         // ids unique across restarts, like the old timestamp suffix did.
@@ -822,17 +833,75 @@ impl MqttClient {
             .clone()
             .filter(|u| !u.is_empty())
             .map(|u| (u, broker.password.clone().unwrap_or_default()));
+        let tls = tls_config(broker)?;
+        // The scheme only says what the log line says; `options.tls` is what
+        // turns TLS on, with the settings above.
+        let scheme = if tls.is_some() { "mqtts" } else { "mqtt" };
 
-        MqttClient {
+        Ok(MqttClient {
             shared: Arc::new(MqttShared::new()),
             reconnect: RelayReconnect::new(),
-            broker_url: format!("mqtt://{}:{}", broker.host, broker.port),
+            broker_url: format!("{scheme}://{}:{}", broker.host, broker.port),
             client_id_prefix: broker.client_id.clone(),
             status_topic: status_topic_for(&config.general.base_topic),
             credentials,
             ack_timeout: Duration::from_secs(broker.ack_timeout.clamp(1, 300).unsigned_abs()),
+            tls,
+        })
+    }
+}
+
+/// The broker TLS settings, or `None` for a plaintext connection.
+///
+/// A `tls_*` path with `tls = false` is refused rather than ignored: whoever
+/// set it meant the connection to be encrypted, and quietly sending the broker
+/// password in the clear instead is the one outcome they did not ask for.
+fn tls_config(broker: &crate::config::BrokerConfig) -> Result<Option<TlsConfig>, RelayError> {
+    let set = |value: &Option<String>| value.clone().filter(|v| !v.trim().is_empty());
+    let ca_file = set(&broker.tls_ca_file);
+    let server_name = set(&broker.tls_server_name);
+    let client_cert = set(&broker.tls_client_cert);
+    let client_key = set(&broker.tls_client_key);
+
+    let refuse = |detail: String| Err(RelayError::Mqtt(detail));
+    if !broker.tls {
+        let named = [
+            ("tls_ca_file", &ca_file),
+            ("tls_server_name", &server_name),
+            ("tls_client_cert", &client_cert),
+            ("tls_client_key", &client_key),
+        ]
+        .into_iter()
+        .find(|(_, value)| value.is_some());
+        return match named {
+            Some((name, _)) => refuse(format!(
+                "'{name}' is set but 'tls' is off; set 'tls = true' (and the broker's TLS port), \
+                 or remove '{name}'"
+            )),
+            None => Ok(None),
+        };
+    }
+
+    let mut tls = match ca_file {
+        Some(path) => TlsConfig::ca_pem_file(path),
+        None => TlsConfig::system_roots(),
+    };
+    match (client_cert, client_key) {
+        (Some(cert), Some(key)) => tls = tls.client_auth_pem_files(cert, key),
+        (None, None) => {}
+        (Some(_), None) => {
+            return refuse("'tls_client_cert' is set without 'tls_client_key'".into());
+        }
+        (None, Some(_)) => {
+            return refuse("'tls_client_key' is set without 'tls_client_cert'".into());
         }
     }
+    if let Some(name) = server_name {
+        tls = tls
+            .server_name(&name)
+            .map_err(|e| RelayError::Mqtt(format!("'tls_server_name' is not usable: {e}")))?;
+    }
+    Ok(Some(tls))
 }
 
 #[cfg(test)]
@@ -939,7 +1008,7 @@ mod tests {
         config.broker.host = "127.0.0.1".to_owned();
         config.broker.port = 1883;
         config.general.base_topic = "myrelay/".to_owned();
-        MqttClient::build(&config)
+        MqttClient::build(&config).expect("a usable configuration")
     }
 
     /// `connected` follows the session, not the existence of a handle.
@@ -1027,9 +1096,99 @@ mod tests {
         let mut config = AppConfig::default();
         config.general.base_topic = "somewhere/else/".to_owned();
         assert_eq!(
-            MqttClient::build(&config).status_topic(),
+            MqttClient::build(&config)
+                .expect("a usable configuration")
+                .status_topic(),
             "somewhere/else/status"
         );
+    }
+
+    // -- broker TLS -----------------------------------------------------
+
+    fn broker_with(edit: impl FnOnce(&mut crate::config::BrokerConfig)) -> AppConfig {
+        let mut config = AppConfig::default();
+        edit(&mut config.broker);
+        config
+    }
+
+    fn refusal(config: &AppConfig) -> String {
+        match MqttClient::build(config) {
+            Ok(_) => panic!("the configuration was accepted"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn tls_is_off_unless_asked_for() {
+        let client = MqttClient::build(&AppConfig::default()).expect("defaults");
+        assert!(client.tls.is_none());
+        assert!(
+            client.broker_url.starts_with("mqtt://"),
+            "{}",
+            client.broker_url
+        );
+    }
+
+    #[test]
+    fn tls_on_trusts_the_system_roots_and_says_so_in_the_url() {
+        let config = broker_with(|b| {
+            b.tls = true;
+            b.port = 8883;
+        });
+        let client = MqttClient::build(&config).expect("a TLS configuration");
+        assert!(client.tls.is_some());
+        assert_eq!(client.broker_url, "mqtts://localhost:8883");
+    }
+
+    /// A TLS setting with TLS off is a mistake that would send the password in
+    /// the clear, so it stops the start instead of being ignored.
+    #[test]
+    fn a_tls_setting_without_tls_is_refused() {
+        let config = broker_with(|b| b.tls_ca_file = Some("/certs/ca.pem".to_owned()));
+        let message = refusal(&config);
+        assert!(
+            message.contains("'tls_ca_file' is set but 'tls' is off"),
+            "{message}"
+        );
+
+        // An empty value is no setting, the way the file writes an unset one.
+        let config = broker_with(|b| b.tls_ca_file = Some(String::new()));
+        assert!(MqttClient::build(&config).expect("unset").tls.is_none());
+    }
+
+    #[test]
+    fn a_client_certificate_needs_its_key_and_the_other_way_round() {
+        let config = broker_with(|b| {
+            b.tls = true;
+            b.tls_client_cert = Some("client.pem".to_owned());
+        });
+        assert!(refusal(&config).contains("without 'tls_client_key'"));
+        let config = broker_with(|b| {
+            b.tls = true;
+            b.tls_client_key = Some("client.key".to_owned());
+        });
+        assert!(refusal(&config).contains("without 'tls_client_cert'"));
+        let config = broker_with(|b| {
+            b.tls = true;
+            b.tls_client_cert = Some("client.pem".to_owned());
+            b.tls_client_key = Some("client.key".to_owned());
+        });
+        // The files are read on connect, so a pair is accepted here.
+        assert!(MqttClient::build(&config).expect("a pair").tls.is_some());
+    }
+
+    #[test]
+    fn the_server_name_has_to_be_a_name_or_an_address() {
+        let config = broker_with(|b| {
+            b.tls = true;
+            b.tls_server_name = Some("broker.lan".to_owned());
+        });
+        assert!(MqttClient::build(&config).is_ok());
+        let config = broker_with(|b| {
+            b.tls = true;
+            b.tls_server_name = Some("not a name".to_owned());
+        });
+        assert!(refusal(&config).contains("'tls_server_name' is not usable"));
     }
 
     /// An empty broker user means no credentials at all, not empty ones.
@@ -1038,10 +1197,15 @@ mod tests {
         let mut config = AppConfig::default();
         config.broker.user = Some(String::new());
         config.broker.password = Some("ignored".to_owned());
-        assert!(MqttClient::build(&config).credentials.is_none());
+        assert!(
+            MqttClient::build(&config)
+                .expect("a usable configuration")
+                .credentials
+                .is_none()
+        );
 
         config.broker.user = Some("someone".to_owned());
-        let with = MqttClient::build(&config);
+        let with = MqttClient::build(&config).expect("a usable configuration");
         assert_eq!(
             with.credentials,
             Some(("someone".to_owned(), "ignored".to_owned()))
@@ -1053,13 +1217,17 @@ mod tests {
     fn the_ack_timeout_defaults_to_glides_and_follows_the_config() {
         let mut config = AppConfig::default();
         assert_eq!(
-            MqttClient::build(&config).ack_timeout,
+            MqttClient::build(&config)
+                .expect("a usable configuration")
+                .ack_timeout,
             mqtt_glide::DEFAULT_ACK_TIMEOUT
         );
 
         config.broker.ack_timeout = 30;
         assert_eq!(
-            MqttClient::build(&config).ack_timeout,
+            MqttClient::build(&config)
+                .expect("a usable configuration")
+                .ack_timeout,
             Duration::from_secs(30)
         );
     }

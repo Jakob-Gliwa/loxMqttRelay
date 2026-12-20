@@ -379,6 +379,11 @@ user = ""  # null becomes empty string in TOML
 password = ""  # null becomes empty string in TOML
 client_id = "loxmqttrelay"
 ack_timeout = 5
+tls = false
+tls_ca_file = ""
+tls_server_name = ""
+tls_client_cert = ""
+tls_client_key = ""
 ```
 
 `client_id` is used as a prefix; the relay appends a random suffix so that
@@ -391,6 +396,34 @@ brokers, NanoMQ among them, answer slowly right after a connect. Messages then
 already flow while the acknowledgement is still missing, and the relay keeps
 retrying the subscription. A larger value, e.g. `30`, gives such a broker the
 time it needs.
+
+#### TLS
+
+Without `tls = true` the connection to the broker is plaintext, and that includes
+`user` and `password`. To encrypt it, switch TLS on and point `port` at the
+broker's TLS listener, usually 8883:
+
+```toml
+[broker]
+host = "broker.lan"
+port = 8883
+tls = true
+```
+
+The broker certificate is then checked against the system's root
+certificates, which the image ships. For a broker with a self-signed or
+private-CA certificate, mount the CA and name it:
+
+| Setting | Purpose |
+|---|---|
+| `tls_ca_file` | PEM file with the CA(s) to trust instead of the system roots, e.g. `/app/config/ca.pem` |
+| `tls_server_name` | The name to check the certificate against when `host` is an address the certificate does not name, usually a bare IP |
+| `tls_client_cert`, `tls_client_key` | PEM certificate chain and private key, for a broker that asks for a client certificate (both or neither) |
+
+The files are read on every connect, so a renewed certificate is picked up at
+the next reconnect. A `tls_*` setting with `tls = false` stops the relay from
+starting instead of being ignored: whoever set it meant the connection to be
+encrypted. None of these settings can be changed over MQTT.
 
 #### MQTT Protocol Version
 
@@ -622,9 +655,9 @@ Three things are refused:
   instead of being written to the file, and so is a `cache_size` above
   1,000,000. Since an update restarts the relay, an unusable value would
   otherwise leave it unable to start.
-- **Endpoints and credentials.** `host`, `port`, `user`, `password`,
-  `miniserver_ip`, `miniserver_port`, `miniserver_user` and `miniserver_pass`
-  cannot be set over MQTT. Their values are valid, so no type check would catch
+- **Endpoints and credentials.** `host`, `port`, `user`, `password`, the
+  broker TLS settings (`tls` and `tls_*`), `miniserver_ip`, `miniserver_port`,
+  `miniserver_user` and `miniserver_pass` cannot be set over MQTT. Their values are valid, so no type check would catch
   them - but pointing the relay at another host would make it authenticate
   there with your Miniserver credentials. Change these in `config.toml` and
   restart.

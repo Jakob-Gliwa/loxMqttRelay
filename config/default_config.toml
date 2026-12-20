@@ -10,6 +10,11 @@ user = ""  # null becomes empty string in TOML
 password = ""  # null becomes empty string in TOML
 client_id = "loxmqttrelay"
 ack_timeout = 5
+tls = false
+tls_ca_file = ""
+tls_server_name = ""
+tls_client_cert = ""
+tls_client_key = ""
 
 [miniserver]
 miniserver_ip = "127.0.0.1"

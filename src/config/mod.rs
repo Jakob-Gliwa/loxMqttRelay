@@ -65,6 +65,19 @@ pub(crate) struct BrokerConfig {
     /// Some brokers (NanoMQ, seen with many retained messages) take longer than
     /// mqtt-glide's default of 5 seconds to acknowledge a SUBSCRIBE.
     pub(crate) ack_timeout: i64,
+    /// Connect over TLS. Off by default, because a broker on 1883 does not
+    /// speak it; the port has to be changed to the TLS one (usually 8883) too.
+    pub(crate) tls: bool,
+    /// PEM file with the CA(s) to trust instead of the system's roots, for a
+    /// broker with a self-signed or private-CA certificate.
+    pub(crate) tls_ca_file: Option<String>,
+    /// The name the broker certificate is checked against, when `host` is an
+    /// address the certificate does not name (usually a bare IP).
+    pub(crate) tls_server_name: Option<String>,
+    /// PEM certificate chain and private key for a broker that asks for a
+    /// client certificate. Both or neither.
+    pub(crate) tls_client_cert: Option<String>,
+    pub(crate) tls_client_key: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,6 +139,11 @@ impl Default for AppConfig {
                 password: None,
                 client_id: "loxmqttrelay".to_owned(),
                 ack_timeout: 5,
+                tls: false,
+                tls_ca_file: None,
+                tls_server_name: None,
+                tls_client_cert: None,
+                tls_client_key: None,
             },
             miniserver: MiniserverConfig {
                 miniserver_ip: "127.0.0.1".to_owned(),
@@ -175,6 +193,11 @@ impl AppConfig {
             "password" => opt_str(&self.broker.password),
             "client_id" => CfgValue::Str(self.broker.client_id.clone()),
             "ack_timeout" => CfgValue::Int(i128::from(self.broker.ack_timeout)),
+            "tls" => CfgValue::Bool(self.broker.tls),
+            "tls_ca_file" => opt_str(&self.broker.tls_ca_file),
+            "tls_server_name" => opt_str(&self.broker.tls_server_name),
+            "tls_client_cert" => opt_str(&self.broker.tls_client_cert),
+            "tls_client_key" => opt_str(&self.broker.tls_client_key),
             "miniserver_ip" => CfgValue::Str(self.miniserver.miniserver_ip.clone()),
             "miniserver_port" => CfgValue::Int(i128::from(self.miniserver.miniserver_port)),
             "miniserver_user" => CfgValue::Str(self.miniserver.miniserver_user.clone()),
@@ -215,6 +238,11 @@ impl AppConfig {
             "password" => self.broker.password = value.as_str().map(str::to_owned),
             "client_id" => self.broker.client_id = text(&value),
             "ack_timeout" => self.broker.ack_timeout = int(&value),
+            "tls" => self.broker.tls = flag(&value),
+            "tls_ca_file" => self.broker.tls_ca_file = value.as_str().map(str::to_owned),
+            "tls_server_name" => self.broker.tls_server_name = value.as_str().map(str::to_owned),
+            "tls_client_cert" => self.broker.tls_client_cert = value.as_str().map(str::to_owned),
+            "tls_client_key" => self.broker.tls_client_key = value.as_str().map(str::to_owned),
             "miniserver_ip" => self.miniserver.miniserver_ip = text(&value),
             "miniserver_port" => self.miniserver.miniserver_port = int(&value),
             "miniserver_user" => self.miniserver.miniserver_user = text(&value),

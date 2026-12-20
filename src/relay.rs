@@ -56,7 +56,7 @@ impl Relay {
         let snapshot = config.snapshot();
         let topics = MqttTopics::from_base(&snapshot.general.base_topic);
 
-        let mqtt = MqttClient::build(&snapshot);
+        let mqtt = MqttClient::build(&snapshot)?;
         let miniserver = MiniserverClient::build(&snapshot);
         let udp = UdpServer::build(&snapshot, mqtt.shared());
 
