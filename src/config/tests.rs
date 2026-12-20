@@ -485,6 +485,90 @@ fn a_verified_key_is_saved_when_it_changes_but_never_over_a_pin() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A save edits the operator's file instead of replacing it: comments, blank
+/// lines, quoting and unknown keys stay, a changed value keeps its comment, and
+/// a field the file lacks is added to its section.
+#[test]
+fn a_save_keeps_comments_and_layout() {
+    let dir = tempdir("keeps-comments");
+    let file = dir.join("config.toml");
+    let written = "\
+# Relay at home
+
+[general]
+log_level = 'INFO'   # literal quoting, unchanged
+base_topic = \"home/\"
+cache_size = 100000
+legacy_option = true  # unknown to the relay
+
+[broker]
+# the broker on the NAS
+host = \"10.0.0.2\"
+port = 1883
+
+[miniserver]
+miniserver_ip = \"10.0.0.3\"
+miniserver_port = 443   # TLS
+miniserver_tls = \"loxonecloud\"
+miniserver_serial = \"\"  # learned on first connect
+
+[topics]
+subscriptions = [
+    \"a/#\",  # first
+    \"b/#\",
+]
+";
+    fs::write(&file, written).expect("written");
+    let store = ConfigStore::load(&file).expect("loads");
+
+    assert!(store.remember_miniserver_serial("504F94A00001"));
+    let saved = fs::read_to_string(&file).expect("saved");
+
+    for kept in [
+        "# Relay at home\n",
+        "log_level = 'INFO'   # literal quoting, unchanged\n",
+        "legacy_option = true  # unknown to the relay\n",
+        "# the broker on the NAS\nhost = \"10.0.0.2\"\n",
+        "miniserver_port = 443   # TLS\n",
+        "    \"a/#\",  # first\n",
+    ] {
+        assert!(saved.contains(kept), "lost {kept:?} in:\n{saved}");
+    }
+    assert!(
+        saved.contains("miniserver_serial = \"504F94A00001\"  # learned on first connect\n"),
+        "{saved}"
+    );
+    // Fields the file did not have land in their own section.
+    let miniserver = &saved[saved.find("[miniserver]").unwrap()..saved.find("[topics]").unwrap()];
+    assert!(
+        miniserver.contains("miniserver_cert_sha256 = \"\""),
+        "{saved}"
+    );
+    assert!(saved.contains("[udp]"), "{saved}");
+    // And the result still loads to the same configuration.
+    let again = ConfigStore::load(&file).expect("still loads");
+    assert_eq!(again.snapshot().miniserver.serial(), Some("504F94A00001"));
+    assert_eq!(again.snapshot().topics.subscriptions, ["a/#", "b/#"]);
+
+    // Saving what is already there changes nothing at all.
+    again.save();
+    assert_eq!(fs::read_to_string(&file).expect("saved"), saved);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A file that no longer parses is written from scratch, as before.
+#[test]
+fn a_broken_file_is_rewritten_whole() {
+    let dir = tempdir("broken-file");
+    let file = dir.join("config.toml");
+    let store = ConfigStore::new(&file, AppConfig::default());
+    fs::write(&file, "[general\n").expect("written");
+    store.save();
+    let saved = fs::read_to_string(&file).expect("saved");
+    assert!(saved.starts_with("[general]\nlog_level = "), "{saved}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A refused batch changes nothing at all, not even the fields before the bad
 /// one.
 #[test]

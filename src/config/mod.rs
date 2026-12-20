@@ -584,7 +584,14 @@ impl ConfigStore {
     /// A relay that cannot save is still a relay that works; it just loses the
     /// change on the next restart, which is what the second message says.
     pub(crate) fn save(&self) {
-        let text = render_toml(&self.read().to_document());
+        let document = self.read().to_document();
+        // Edit the file the operator wrote rather than replace it, so their
+        // comments and layout survive. Only a file that is missing or no longer
+        // parses is written from scratch.
+        let text = fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|current| edit_toml(&current, &document))
+            .unwrap_or_else(|| render_toml(&document));
         match fs::write(&self.path, text) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -666,6 +673,87 @@ fn render_toml(document: &[(ConfigSection, Vec<(&'static str, CfgValue)>)]) -> S
         }
     }
     out
+}
+
+/// `current` with the values in `document` written into it, everything else
+/// left as it was: comments, blank lines, key order, the quoting of values that
+/// did not change, and keys the relay does not know.
+///
+/// A changed value keeps the comment after it. A field the file lacks is added
+/// after the field that precedes it in [`schema::FIELDS`], a missing section at
+/// the end of the file. `None`
+/// when `current` is not TOML or a section is not a plain `[table]`, for the
+/// caller to write the file from scratch instead.
+fn edit_toml(
+    current: &str,
+    document: &[(ConfigSection, Vec<(&'static str, CfgValue)>)],
+) -> Option<String> {
+    let mut file: toml_edit::DocumentMut = current.parse().ok()?;
+    for (section, entries) in document {
+        let root = file.as_table_mut();
+        if root.get(section.as_str()).is_none() {
+            root.insert(
+                section.as_str(),
+                toml_edit::Item::Table(toml_edit::Table::new()),
+            );
+        }
+        let table = root.get_mut(section.as_str())?.as_table_mut()?;
+        // Where each key goes: the ones already there keep their place, an
+        // added one follows the field before it.
+        let mut place: std::collections::HashMap<String, (isize, usize)> = table
+            .iter()
+            .enumerate()
+            .map(|(i, (key, _))| (key.to_owned(), (i as isize, 0)))
+            .collect();
+        let mut after = (-1, 0);
+        let mut added = false;
+        for (name, wanted) in entries {
+            let existing = table.get_mut(name);
+            let held = existing
+                .as_deref()
+                .and_then(toml_edit::Item::as_value)
+                .and_then(cfg_value_of);
+            if held.as_ref() == Some(wanted) {
+                after = place.get(*name).copied().unwrap_or(after);
+                continue;
+            }
+            let mut text = String::new();
+            write_toml_value(&mut text, wanted);
+            let mut value: toml_edit::Value = text.parse().ok()?;
+            match existing {
+                Some(toml_edit::Item::Value(old)) => {
+                    *value.decor_mut() = old.decor().clone();
+                    *old = value;
+                }
+                Some(other) => *other = toml_edit::Item::Value(value),
+                None => {
+                    table.insert(name, toml_edit::Item::Value(value));
+                    place.insert((*name).to_owned(), (after.0, after.1 + 1));
+                    added = true;
+                }
+            }
+            after = place.get(*name).copied().unwrap_or(after);
+        }
+        if added {
+            let rank = |key: &toml_edit::Key| place.get(key.get()).copied();
+            table.sort_values_by(|a, _, b, _| rank(a).cmp(&rank(b)));
+        }
+    }
+    Some(file.to_string())
+}
+
+/// A value in the file, in the shapes the configuration uses; `None` for any
+/// other, which then simply counts as changed.
+fn cfg_value_of(value: &toml_edit::Value) -> Option<CfgValue> {
+    Some(match value {
+        toml_edit::Value::String(s) => CfgValue::Str(s.value().clone()),
+        toml_edit::Value::Integer(i) => CfgValue::Int(i128::from(*i.value())),
+        toml_edit::Value::Boolean(b) => CfgValue::Bool(*b.value()),
+        toml_edit::Value::Array(items) => {
+            CfgValue::List(items.iter().map(cfg_value_of).collect::<Option<_>>()?)
+        }
+        _ => return None,
+    })
 }
 
 fn write_toml_value(out: &mut String, value: &CfgValue) {

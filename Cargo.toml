@@ -86,6 +86,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 # The price is a few MB more resident memory. Set in main.rs only, so the
 # launcher and the tests keep the system allocator.
 mimalloc = { version = "0.1.52", default-features = false }
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse", "display"] }
 
 [lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }
