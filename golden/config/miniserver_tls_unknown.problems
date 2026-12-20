@@ -1,0 +1,2 @@
+[miniserver] 'miniserver_tls' must be one of auto, loxonecloud, webpki, pinned, off, got 'strict'
+[miniserver] 'miniserver_cert_sha256' must be a SHA-256 fingerprint, 64 hex digits (colons allowed), got 'abc'

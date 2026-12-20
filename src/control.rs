@@ -306,7 +306,8 @@ mod tests {
             br#"{"tls_ca_file": "/tmp/attacker-ca.pem"}"#.as_slice(),
             br#"{"tls_server_name": "evil.example"}"#.as_slice(),
             br#"{"miniserver_serial": "504F94AAAAAA"}"#.as_slice(),
-            br#"{"miniserver_plaintext": true}"#.as_slice(),
+            br#"{"miniserver_tls": "off"}"#.as_slice(),
+            br#"{"miniserver_cert_sha256": "00"}"#.as_slice(),
             // Protected: each of these widens who may reach the Miniserver.
             br#"{"topic_whitelist": ["any_input"]}"#.as_slice(),
             br#"{"sync_with_miniserver": false}"#.as_slice(),

@@ -586,43 +586,63 @@ connection. There is no second path - the plain HTTP option has been removed.
 [miniserver]
 miniserver_ip = "192.168.X.X"
 miniserver_port = 443
+miniserver_tls = "loxonecloud"
 miniserver_serial = ""          # learned on the first connection, then enforced
-miniserver_plaintext = false
+miniserver_cert_sha256 = ""     # only for miniserver_tls = "pinned"
 miniserver_user = "your-user"
 miniserver_pass = "your-password"
 ```
 
-The websocket runs over TLS (`wss://`, and `https://` for the configuration
-download). A Miniserver reached by its IP presents a public Let's Encrypt
-certificate for `*.<serial>.dyndns.loxonecloud.com`, so the relay checks the
-chain against the public roots and the name against the Miniserver's **serial
-number** rather than the address it dialled. That keeps working when the
-certificate is renewed every few months, and it cannot be satisfied by any
-certificate other than the one issued for that Miniserver.
+`miniserver_tls` decides how the connection is secured:
 
-| setting | default | meaning |
+| mode | for | what is checked |
 |---|---|---|
-| `miniserver_port` | `443` | Port of the websocket handshake; any port other than the scheme's own is put in the URL. |
-| `miniserver_serial` | `""` | Twelve hex digits, on the device and in Loxone Config (`:` and `-` are ignored). |
-| `miniserver_plaintext` | `false` | Plain `ws://`/`http://`, for a Generation 1 Miniserver without TLS. |
+| `loxonecloud` | a Generation 2 Miniserver reached by IP - the usual case | the public chain, and the name `*.<serial>.dyndns.loxonecloud.com` against `miniserver_serial` |
+| `webpki` | a certificate uploaded in Loxone Config that a public CA issued | the public chain, and the name against `miniserver_ip`, which then has to be that name |
+| `pinned` | a Miniserver without internet access, or any certificate no public CA vouches for | only the public key, against `miniserver_cert_sha256`; issuer and expiry do not matter |
+| `off` | a Generation 1 Miniserver without TLS | nothing - plain `ws://`/`http://` |
+| `auto` | configurations from before TLS; the default when the field is missing | `loxonecloud` on port 443, `off` on any other port, with a warning on every start |
 
-**The serial.** Left empty, it is learned from the certificate on the first
-connection and written to `config.toml` at once, with a warning in the log
-that names it - compare it with the one on the device. Until then the relay
-accepts any valid Loxone Cloud certificate, so on an untrusted network enter
-it yourself before the first start.
+**`loxonecloud`.** A Miniserver presents a public Let's Encrypt certificate for
+`*.<serial>.dyndns.loxonecloud.com`, so the relay checks the chain against the
+public roots and the name against the Miniserver's **serial number** rather
+than the address it dialled. That survives the renewal every few months, and no
+certificate other than the one issued for that Miniserver passes. Leave
+`miniserver_serial` empty and it is learned on the first connection and written
+to `config.toml` at once, with a warning in the log that names it - compare it
+with the serial on the device or in Loxone Config. Until then the relay accepts
+any valid Loxone Cloud certificate, so on an untrusted network enter it
+yourself (twelve hex digits; `:` and `-` are ignored). The Miniserver renews its
+certificate through `ca.loxonecloud.com`; without internet access it expires,
+and the relay refuses to connect and says so. The host running the relay needs a
+correct clock.
 
-**What has to be true on the Miniserver's side.** It needs its Loxone Cloud
-certificate, which it renews through `ca.loxonecloud.com`: a Miniserver without
-internet access lets it expire, and the relay then refuses to connect and says
-so. A certificate uploaded in Loxone Config instead is not supported over TLS
-yet. The host running the relay needs a correct clock.
+**`pinned`.** For a Miniserver that cannot renew, pin its key instead. Read the
+fingerprint once, from a network you trust:
 
-**Plain http.** `miniserver_plaintext = true` is for Miniservers without TLS.
-The login and the token stay encrypted (AES/RSA), but commands, values and the
-configuration file cross the network readable, and the relay warns about it on
-every start. `miniserver_port = 80` without it is refused at startup, naming
-both ways out: that is what every configuration from before TLS says.
+```bash
+openssl s_client -connect 192.168.X.X:443 </dev/null 2>/dev/null \
+  | openssl x509 -pubkey -noout \
+  | openssl pkey -pubin -outform der \
+  | openssl dgst -sha256
+```
+
+and put the 64 hex digits into `miniserver_cert_sha256` (colons are fine). The
+pin holds as long as the Miniserver keeps its key; if it is ever given a new
+certificate, the relay refuses it until the fingerprint is updated.
+
+**`off` and `auto`.** Without TLS the login and the token stay encrypted
+(AES/RSA), but commands, values and the configuration file cross the network
+readable. `auto` keeps a configuration from before TLS working as it did -
+port 443 meant TLS, anything else plain http - and warns on every start where
+that is plain http. Set `miniserver_port = 443` (and, for clarity,
+`miniserver_tls = "loxonecloud"`), or `miniserver_tls = "off"` to keep plain
+http deliberately. A later release will stop falling back to plain http under
+`auto`.
+
+Settings that contradict each other - `pinned` without a fingerprint, a
+fingerprint under another mode, a TLS mode on port 80 - stop the relay at
+startup with what to change.
 
 The connection is opened during startup, and its loss is what triggers the
 [whitelist resync](#automatic-resync-after-a-miniserver-restart).
@@ -632,7 +652,7 @@ The connection provides:
 - Token-based authentication, with the token refreshed before it expires
 - Automatic reconnection, retried for as long as it takes
 - A keepalive, so a dead connection is noticed without traffic
-- TLS by default, verified against the Miniserver's serial; plain ws:// only on request
+- TLS, verified against the Miniserver's serial (or a pinned key); plain ws:// for Miniservers without it
 
 What it does not provide is a confirmation per value. A command is written to
 the socket and that is the end of it - the Miniserver does not answer it, and
@@ -686,8 +706,8 @@ Three things are refused:
   otherwise leave it unable to start.
 - **Endpoints and credentials.** `host`, `port`, `user`, `password`, the
   broker TLS settings (`tls` and `tls_*`), `miniserver_ip`, `miniserver_port`,
-  `miniserver_serial`, `miniserver_plaintext`, `miniserver_user` and
-  `miniserver_pass` cannot be set over MQTT. Their values are valid, so no type check would catch
+  `miniserver_tls`, `miniserver_serial`, `miniserver_cert_sha256`,
+  `miniserver_user` and `miniserver_pass` cannot be set over MQTT. Their values are valid, so no type check would catch
   them - but pointing the relay at another host would make it authenticate
   there with your Miniserver credentials. Change these in `config.toml` and
   restart.

@@ -10,7 +10,9 @@
 //! is expected, because that is a natural thing to publish, whereas a TOML file
 //! has real arrays and no reason to. Everything else is shared.
 
-use crate::config::schema::{Check, ConfigSection, FieldKind, FieldSpec, MAX_CACHE_SIZE, field};
+use crate::config::schema::{
+    Check, ConfigSection, FieldKind, FieldSpec, MAX_CACHE_SIZE, MINISERVER_TLS_MODES, field,
+};
 use crate::config::value::CfgValue;
 use crate::util::strip_space;
 
@@ -125,6 +127,18 @@ pub(crate) fn value_problem(name: &str, checks: &[Check], value: &CfgValue) -> O
                 .map(|_| format!("'{name}' cannot be empty")),
             Check::RegexList => regex_problem(name, value),
             Check::Serial => value.as_str().and_then(|s| serial_problem(name, s)),
+            Check::MiniserverTls => value
+                .as_str()
+                .filter(|s| {
+                    !MINISERVER_TLS_MODES.contains(&strip_space(s).to_ascii_lowercase().as_str())
+                })
+                .map(|s| {
+                    format!(
+                        "'{name}' must be one of {}, got '{s}'",
+                        MINISERVER_TLS_MODES.join(", ")
+                    )
+                }),
+            Check::Sha256 => value.as_str().and_then(|s| sha256_problem(name, s)),
         };
         if problem.is_some() {
             return problem;
@@ -146,6 +160,30 @@ fn serial_problem(name: &str, text: &str) -> Option<String> {
         "'{name}' must be the Miniserver's serial number, twelve hex digits such as \
          504F94A00000, got '{text}'"
     ))
+}
+
+/// Why `text` is not a SHA-256 fingerprint. Empty means none is configured.
+fn sha256_problem(name: &str, text: &str) -> Option<String> {
+    if strip_space(text).is_empty() || parse_sha256(text).is_some() {
+        return None;
+    }
+    Some(format!(
+        "'{name}' must be a SHA-256 fingerprint, 64 hex digits (colons allowed), got '{text}'"
+    ))
+}
+
+/// A SHA-256 fingerprint as written by `openssl dgst`, with or without colons.
+pub(crate) fn parse_sha256(text: &str) -> Option<[u8; 32]> {
+    let digits: Vec<u8> = strip_space(text).bytes().filter(|b| *b != b':').collect();
+    if digits.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (byte, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// The first unusable pattern in a filter list.

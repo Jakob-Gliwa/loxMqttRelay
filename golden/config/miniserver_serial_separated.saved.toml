@@ -18,9 +18,10 @@ tls_client_key = ""
 
 [miniserver]
 miniserver_ip = "127.0.0.1"
-miniserver_port = 80
+miniserver_port = 443
+miniserver_tls = "loxonecloud"
 miniserver_serial = "50:4f:94:a0:00:00"
-miniserver_plaintext = true
+miniserver_cert_sha256 = ""
 miniserver_user = ""
 miniserver_pass = ""
 sync_with_miniserver = true

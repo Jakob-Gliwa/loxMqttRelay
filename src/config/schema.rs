@@ -120,7 +120,15 @@ pub(crate) enum Check {
     /// A Miniserver serial: twelve hex digits, `:` and `-` ignored; empty for
     /// none.
     Serial,
+    /// One of [`MINISERVER_TLS_MODES`].
+    MiniserverTls,
+    /// A SHA-256 fingerprint: 64 hex digits, `:` ignored; empty for none.
+    Sha256,
 }
+
+/// How the Miniserver connection is secured; see `miniserver::endpoint`.
+pub(crate) const MINISERVER_TLS_MODES: [&str; 5] =
+    ["auto", "loxonecloud", "webpki", "pinned", "off"];
 
 /// One field, and everything about it that is not its value.
 #[derive(Clone, Copy, Debug)]
@@ -262,6 +270,13 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         protected: true,
     },
     FieldSpec {
+        name: "miniserver_tls",
+        section: ConfigSection::Miniserver,
+        kind: FieldKind::Str,
+        checks: &[Check::MiniserverTls],
+        protected: true,
+    },
+    FieldSpec {
         name: "miniserver_serial",
         section: ConfigSection::Miniserver,
         kind: FieldKind::OptStr,
@@ -269,10 +284,10 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         protected: true,
     },
     FieldSpec {
-        name: "miniserver_plaintext",
+        name: "miniserver_cert_sha256",
         section: ConfigSection::Miniserver,
-        kind: FieldKind::Bool,
-        checks: &[],
+        kind: FieldKind::OptStr,
+        checks: &[Check::Sha256],
         protected: true,
     },
     FieldSpec {
