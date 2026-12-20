@@ -68,6 +68,8 @@ bytestring = "1.6"
 # would scramble that into something an operator cannot follow back to a line.
 # It resolves to `indexmap`, which the graph already carries.
 toml = { version = "1.2.3", features = ["preserve_order"] }
+# Edits config.toml in place, so comments and layout survive a save.
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse", "display"] }
 # getuid/getgid for the "cannot write the config" hint, and uname for the startup
 # banner. Both need a syscall std does not expose; rustix is the way to make them
 # without putting the crate's first `unsafe` block in a diagnostic message.
@@ -86,7 +88,11 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 # The price is a few MB more resident memory. Set in main.rs only, so the
 # launcher and the tests keep the system allocator.
 mimalloc = { version = "0.1.52", default-features = false }
-toml_edit = { version = "0.25.22", default-features = false, features = ["parse", "display"] }
+
+# tracing is not used directly; it is a dependency only to enable its `log`
+# feature (see the comment on it above), which cargo-machete cannot see.
+[package.metadata.cargo-machete]
+ignored = ["tracing"]
 
 [lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }

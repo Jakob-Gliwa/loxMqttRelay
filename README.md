@@ -6,22 +6,22 @@
 [![Static Badge](https://img.shields.io/badge/get_it-on_Docker_Hub-blue)](https://hub.docker.com/r/acidcliff/loxmqttrelay)
 
 This MQTT Relay enables seamless communication between your MQTT devices/services and Loxone Miniserver.
-It is heavily insipred and based upon the extraordinary work of [Loxberry](https://github.com/mschlenstedt/Loxberry) - especially the MQTT Gateway.
+It is heavily inspired and based upon the extraordinary work of [Loxberry](https://github.com/mschlenstedt/Loxberry) - especially the MQTT Gateway.
 
-The MQTT has been created with several goals in mind:
+The MQTT Relay has been created with several goals in mind:
 - Follow best practices established by the Loxberry community
-- Providing isolated MQTT bridging capabilites for scenarios, where a full Loxberry installation is not necessary
+- Providing isolated MQTT bridging capabilities for scenarios, where a full Loxberry installation is not necessary
 - Enabling provisioning over Docker
 - Optimizing for low power scenarios
 
-To achieve these goals the MQTT Relay for Loxone uses more opionionted and minimalist approach:
+To achieve these goals the MQTT Relay for Loxone uses more opinionated and minimalist approach:
 1. Inbound communication with the MQTT Relay is done exclusively via UDP, with a reduced featureset compared to Loxberry
 2. Outbound communication with the Miniserver is done exclusively via Websocket (no UDP capability)
-3. Interaction with the MQTT Relay is done primarily via MQTT, configuration is done exclusively via the `config.toml` file, but no integrated functionality like MQTT-Finder, Incoming Message Overview 
-4. Except for boolean mapping and JSON flatteining, no transformers
+3. Interaction with the MQTT Relay is done primarily via MQTT, and configuration is done exclusively via the `config.toml` file. There is no integrated functionality like the MQTT Finder or the Incoming Message Overview
+4. Except for boolean mapping and JSON flattening, no transformers
 5. No provisioning of an integrated packaged MQTT broker
 
-The general mindset is to use MQTT Relay for Loxone in conjunctin with other tools:
+The general mindset is to use MQTT Relay for Loxone in conjunction with other tools:
 - Using MQTT Monitoring tools like MQTT Explorer to find MQTT-Topics and get information about the processed and forwarded topics from the MQTT Relay
 - Using middleware like Node-Red, Homeassistant for transformation of topics
 - Using an external MQTT Broker of your choice
@@ -46,9 +46,9 @@ docker run -d \
   -v $(pwd)/config:/app/config \
   -p 11884:11884/udp \
   acidcliff/loxmqttrelay:latest
-
-Optionally set -e LOG_LEVEL=DEBUG for more detailed logging
 ```
+
+Optionally add `-e LOG_LEVEL=DEBUG` for more detailed logging.
 
 ### Image tags
 
@@ -70,43 +70,48 @@ Pin a version tag if an update should be a decision rather than a restart -
 `latest` moves under you the next time the container is recreated.
 
 ### Local installation
-```bash
-  1. Clone the repository:
-    ```bash
-    git clone https://github.com/Jakob-Gliwa/loxMqttRelay.git
-    cd loxmqttrelay
-    ```
 
-  2. Copy the default configuration:
-    ```bash
-    cp config/default_config.toml config/config.toml
-    ```
+1. Clone the repository:
 
-  3. Edit config/config.toml with your settings:
-    ```toml
-    [broker]
-    host = "your-mqtt-broker"
-    port = 1883
-    
-    [miniserver]
-    miniserver_ip = "your-miniserver-ip"
-    miniserver_user = "your-user"
-    miniserver_pass = "your-password"
-    ```
+   ```bash
+   git clone https://github.com/Jakob-Gliwa/loxMqttRelay.git
+   cd loxMqttRelay
+   ```
 
-  4. Build and run:
-    ```bash
-    cargo build --release --bin loxmqttrelay-relay
-    ./target/release/loxmqttrelay-relay --config config/config.toml
-    ```
+2. Copy the default configuration:
 
-    The relay is a single static binary with no runtime dependencies. A Rust
-    toolchain is all that is needed to build it; there is nothing to install
-    afterwards.
+   ```bash
+   cp config/default_config.toml config/config.toml
+   ```
 
-    `--config` defaults to `config/config.toml`, and `--log-level` overrides the
-    level in the file. `LOG_LEVEL` in the environment sits between the two.
-```
+3. Edit `config/config.toml` with your settings:
+
+   ```toml
+   [broker]
+   host = "your-mqtt-broker"
+   port = 1883
+
+   [miniserver]
+   miniserver_ip = "your-miniserver-ip"
+   miniserver_user = "your-user"
+   miniserver_pass = "your-password"
+   ```
+
+4. Build and run:
+
+   ```bash
+   cargo build --release --bin loxmqttrelay-relay
+   ./target/release/loxmqttrelay-relay --config config/config.toml
+   ```
+
+The relay is a single static binary with no runtime dependencies. A Rust
+toolchain is all that is needed to build it; there is nothing to install
+afterwards.
+
+`--config` (or the `CONFIG_PATH` environment variable) defaults to
+`config/config.toml`, and `--log-level` overrides the level in the file.
+`LOG_LEVEL` in the environment sits between the two.
+
 ## Architecture
 
 #### MQTT Subscribe
@@ -119,8 +124,8 @@ graph LR
 ```mermaid
 graph LR
     Relay[MQTT Relay] --> |MQTT| MQTT[MQTT Broker]
-    UPD[UDP Client] --> |UDP Message| Relay[MQTT Relay]
-    Loxone[Loxone Miniserver] -->|UDP Message| UPD[UDP Client]
+    UDP[UDP Client] --> |UDP Message| Relay[MQTT Relay]
+    Loxone[Loxone Miniserver] -->|UDP Message| UDP[UDP Client]
 ```
 
 #### Where the work happens
@@ -159,7 +164,6 @@ the Miniserver's configuration.
 - Live configuration updates via MQTT
 - Automatic synchronization of whitelisted topics using the Miniserver configuration
 - Robust XML scanning that salvages what it can from malformed Loxone configurations
-- Topic monitoring and processing feedback
 - Configuration via `config.toml`
 
 ## UDP Communication
@@ -221,8 +225,9 @@ loxmqttrelay-relay
 ```
 
 The configuration file defaults to `config/config.toml`; `--config` points it
-elsewhere. The logging level comes from `--log-level`, then the `LOG_LEVEL`
-environment variable, then `general.log_level` in the file:
+elsewhere, and so does the `CONFIG_PATH` environment variable (the flag wins if
+both are given). The logging level comes from `--log-level`, then the
+`LOG_LEVEL` environment variable, then `general.log_level` in the file:
 ```bash
 loxmqttrelay-relay --config /etc/loxmqttrelay.toml --log-level INFO
 ```
@@ -242,7 +247,7 @@ docker run -d \
   -v /path/to/your/config:/app/config \
   -e LOG_LEVEL=INFO \
   -p 11884:11884/udp \
-  mqttrelay
+  acidcliff/loxmqttrelay:latest
 ```
 
 ### Configuration
@@ -260,7 +265,9 @@ docker run -d \
 
 - **Logging Level**: Control the verbosity of logging:
   - Set `LOG_LEVEL` to one of: DEBUG, INFO, WARNING, ERROR, CRITICAL
-  - Default is INFO if not specified
+  - The image sets `LOG_LEVEL=INFO` itself, so INFO applies if you pass nothing,
+    and `general.log_level` in `config.toml` is ignored unless `LOG_LEVEL` is
+    unset or overridden (see [Logging Configuration](#logging-configuration))
   - Example: `-e LOG_LEVEL=DEBUG` for detailed logging
 
 - **Ports**:
@@ -269,7 +276,6 @@ docker run -d \
 ### Example docker-compose.yml
 
 ```yaml
-version: '3'
 services:
   mqttrelay:
     image: acidcliff/loxmqttrelay:latest
@@ -343,10 +349,15 @@ The logging level can be set in three ways, with the following priority (highest
    loxmqttrelay-relay --log-level DEBUG
    ```
 
-2. Environment variable (when using Docker):
+2. Environment variable `LOG_LEVEL`:
    ```bash
    docker run -e LOG_LEVEL=DEBUG ...
    ```
+   The Docker image sets `LOG_LEVEL=INFO` (an `ENV` in the Dockerfile). Because the
+   environment variable outranks the file, `general.log_level` in `config.toml`
+   only applies in Docker if `LOG_LEVEL` is unset in the container, which the
+   stock image never does. Pass the level you want as `-e LOG_LEVEL=...`
+   instead.
 
 3. Configuration file (config.toml):
    ```toml
@@ -361,22 +372,22 @@ Available log levels: DEBUG, INFO, WARNING, ERROR, CRITICAL
 - ERROR: Error messages for serious problems
 - CRITICAL: Critical issues that may prevent operation
 
-An invalid level in the config file is refused at startup. On the command line
-or in `LOG_LEVEL` it falls back to INFO with a warning rather than to DEBUG,
-which is the one level that also logs message payloads.
+An invalid level in the config file is refused at startup, and so is an invalid
+`--log-level` (the command line parser rejects it). Only an invalid `LOG_LEVEL`
+falls back to INFO, with a warning, rather than to DEBUG, which is the one level
+that also logs message payloads.
 
 `RUST_LOG` still overrides all of it, per module, if you want to turn a single
-part of the relay up without the rest.
-Set `RUST_LOG` if you want to override it there on its own (for example
-`RUST_LOG=loxmqttrelay::udp=debug`); it takes precedence over `LOG_LEVEL`.
+part of the relay up without the rest (for example
+`RUST_LOG=loxmqttrelay::udp=debug`).
 
 ### MQTT Broker Settings
 ```toml
 [broker]
 host = "test.mosquitto.org"
 port = 1884
-user = ""  # null becomes empty string in TOML
-password = ""  # null becomes empty string in TOML
+user = ""
+password = ""
 client_id = "loxmqttrelay"
 ack_timeout = 5
 tls = false
@@ -507,13 +518,13 @@ subscription_filters = ["^device/.*/(debug|internal)$"]
 topic_whitelist = []
 do_not_forward = []
 ```
-Subscriptions define to which topics the MQTT Relay will subscribe. Subscriptions follow the MQTT subcrition syntax.
+Subscriptions define to which topics the MQTT Relay will subscribe. Subscriptions follow the MQTT subscription syntax.
 Subscription filters drop matching topics from further processing - a topic that
 matches is not looked at again. They are regular expressions, matched by the
 Rust regex engine, which does not support lookahead or backreferences. A pattern
 that does not compile stops the relay at startup rather than being skipped, so a
 typo cannot quietly let through what it was meant to hold back.
-If you just wish to stop topics from being sent to the miniserver use the doNotForward-Option
+If you just wish to stop topics from being sent to the miniserver use the `do_not_forward` option
 
 #### Topic Normalization
 When forwarding topics to Loxone, the MQTT Relay automatically normalizes topic names:
@@ -536,7 +547,7 @@ sent. The one exception is a binary payload, which is forwarded as
 command.
 
 #### Topic Whitelist
-Alternatively to (or in combination with subscription filters) a topic whitelist can be defined. Only topics contained in the whitelist will be forwarded to the Miniserver. The topic whitelist is applied to the processed topics (so with boolean mapping and json flatteining applied if so selected) and with the normalization to send it to the Miniserver (so "device/status" becomes "device_status"):
+Alternatively to (or in combination with subscription filters) a topic whitelist can be defined. Only topics contained in the whitelist will be forwarded to the Miniserver. The topic whitelist is applied to the processed topics (so with boolean mapping and json flattening applied if so selected) and with the normalization to send it to the Miniserver (so "device/status" becomes "device_status"):
 ```toml
 [topics]
 topic_whitelist = ["device_status","sensor_data"]
@@ -562,8 +573,8 @@ an error naming the offending expression instead of being silently skipped.
 ### Data Processing Options
 ```toml
 [processing]
-expand_json = false // Expand JSON payloads into individual values
-convert_booleans = false // Map boolean-like strings to 1 / 0
+expand_json = false        # Expand JSON payloads into individual values
+convert_booleans = false   # Map boolean-like strings to 1 / 0
 ```
 
 With `convert_booleans = true`, values such as `true`, `yes`, `on`, `enabled`,
@@ -701,10 +712,9 @@ session all the same: it uses the session's TLS settings and serial check,
 and is authenticated with a one-time hash of the session token, so the password
 never crosses the network and nothing read off the wire can be replayed.
 
-The relay appears in the Miniserver's token list as `loxmqttrelay`. A relay
-built on loxwebsocket 0.4 or later derives its client UUID per installation
-instead of sharing one hard-coded UUID with every other installation, so its
-first start after that upgrade acquires a new token.
+The relay appears in the Miniserver's token list as `loxmqttrelay`. Its client
+UUID is derived per installation rather than shared with every other
+installation, so each installation holds a token of its own.
 
 #### UDP Communication
 ```toml
@@ -722,7 +732,7 @@ datagram is parsed and turned into an MQTT publish entirely on the hot path.
 
 ## Dynamic Configuration Updates
 
-You can update the relays's configuration on the fly using MQTT messages. All topics are prefixed with your configured `base_topic`.
+You can update the relay's configuration on the fly using MQTT messages. All topics are prefixed with your configured `base_topic`, which ends in `/` (for example `myrelay/`), so the set topic is `myrelay/config/set`.
 
 ### What can be changed remotely
 
@@ -763,9 +773,9 @@ and logs a warning instead.
 ### List Management
 
 #### Set Complete Lists
-Topic: `config/set`
+Topic: `{base_topic}config/set`
 
-Set will ceompletely overwrite the current settings with the given keys.
+Set will completely overwrite the current settings with the given keys.
 
 ```json
 {
@@ -775,7 +785,7 @@ Set will ceompletely overwrite the current settings with the given keys.
 ```
 
 #### Add to Lists
-Topic: `config/add`
+Topic: `{base_topic}config/add`
 
 Add is just available for lists and will add the given elements to the list of the given keys.
 
@@ -786,7 +796,7 @@ Add is just available for lists and will add the given elements to the list of t
 ```
 
 #### Remove from Lists
-Topic: `config/remove`
+Topic: `{base_topic}config/remove`
 
 Remove is just available for lists and will remove the given elements to the list of the given keys.
 
@@ -797,38 +807,75 @@ Remove is just available for lists and will remove the given elements to the lis
 ```
 
 ### Get Current Configuration
-Topic: `config/get`
+Topic: `{base_topic}config/get`
 
-Publish any message to this topic to receive the current configuration. The relay will respond on `config/response` with the current configuration in JSON format. Note that sensitive information (login credentials) will be removed from the response.
+Publish any message to this topic to receive the current configuration. The relay will respond on `{base_topic}config/response` with the current configuration in JSON format. Note that sensitive information (login credentials) will be removed from the response.
 
-Example response on `config/response`:
+Example response on `{base_topic}config/response`:
 ```json
 {
+    "general": {
+        "log_level": "INFO",
+        "base_topic": "myrelay/",
+        "cache_size": 100000
+    },
     "broker": {
         "host": "192.168.X.X",
-        "port": 1883
+        "port": 1883,
+        "client_id": "loxmqttrelay",
+        "ack_timeout": 5,
+        "tls": false,
+        "tls_ca_file": null,
+        "tls_server_name": null,
+        "tls_client_cert": null,
+        "tls_client_key": null
     },
-    "base_topic": "mqttrelay/",
-    "subscriptions": ["device/#", "sensor/#"],
-    "topic_whitelist": ["device_status", "sensor_data"],
-    "expand_json": true,
-    "convert_booleans": true,
-    "udpinport": 11884,
-    "miniserver_ip": "192.168.X.X"
+    "miniserver": {
+        "miniserver_ip": "192.168.X.X",
+        "miniserver_port": 443,
+        "miniserver_tls": "loxonecloud",
+        "miniserver_serial": null,
+        "miniserver_cert_sha256": null,
+        "sync_with_miniserver": true
+    },
+    "topics": {
+        "subscriptions": ["device/#", "sensor/#"],
+        "subscription_filters": [],
+        "topic_whitelist": ["device_status", "sensor_data"],
+        "do_not_forward": []
+    },
+    "processing": {
+        "expand_json": true,
+        "convert_booleans": true
+    },
+    "udp": {
+        "udp_in_port": 11884,
+        "udp_source_filter_enabled": true,
+        "udp_allowed_sources": []
+    }
 }
 ```
 
+The relay publishes it as one compact line; it is shown indented here. The
+broker `user` and `password` and the `miniserver_user` and `miniserver_pass` are
+left out of it entirely.
+
 ### Control Commands
 
-- `{base_topic}/config/update`: Reload configuration from file
-- `{base_topic}/config/restart`: Restart the MQTT Relay application
+All control topics are plain topics under `base_topic`, without a retain flag:
+
+- `{base_topic}config/get`: Publish the current configuration (credentials removed) on `{base_topic}config/response`
+- `{base_topic}config/set`, `{base_topic}config/add`, `{base_topic}config/remove`: Change the configuration as described above; each applies the update and restarts the relay
+- `{base_topic}config/update`: Reload configuration from file (restarts the relay)
+- `{base_topic}config/restart`: Restart the MQTT Relay application
+- `{base_topic}miniserverevent/startup`: Trigger a whitelist resync (see [Trigger Manual Sync](#trigger-manual-sync))
 
 ## Miniserver Integration
 
 ### Automatic Configuration Sync
 
 Enable automatic synchronization with your Miniserver's configuration:
-```json
+```toml
 [miniserver]
 sync_with_miniserver = true
 ```
@@ -839,7 +886,7 @@ When enabled, the relay will:
 - Treat that whitelist as mandatory: an empty list forwards nothing
 - Resync when Miniserver configuration changes
 
-Caution: This function will assume that every Virtual Input is a possible target for forwarding mqtt messaages.
+Caution: This function will assume that every Virtual Input is a possible target for forwarding mqtt messages.
 
 ### Automatic Resync After a Miniserver Restart
 
@@ -849,11 +896,11 @@ Only a reconnect does this. The first connect does not, because startup already 
 
 ### Trigger Manual Sync
 
-Configure your Miniserver to publish any message to `{base_topic}/miniserverevent/startup` on startup to trigger an automatic resync with the Miniserver configuration.
+Configure your Miniserver to publish any message to `{base_topic}miniserverevent/startup` on startup to trigger an automatic resync with the Miniserver configuration.
 
 ## Testing Setup
 
-The relay is Rust and so are its tests - 234 of them, all in-module.
+The relay is Rust and so are its tests, all in-module.
 
 ```bash
 cargo nextest run
@@ -880,7 +927,7 @@ nothing.
 
 ### The configuration file, specified by example
 
-`golden/config/` is the specification for `src/config`: 40 documents and 41
+`golden/config/` is the specification for `src/config`: a set of documents and
 control-topic updates, each paired with exactly what the relay does with it -
 every validation message in file order, the file that gets written, and the
 exact bytes of a `config/get` response. `src/config/tests.rs` asserts all of it.
@@ -942,27 +989,6 @@ before any of that runs, a failing gate turns the release back into a draft.
 - The relay automatically restarts after configuration changes to apply new settings
 - Regular backups of your configuration file are recommended
 - Test configuration changes in a development environment first
-- Topic monitoring can increase MQTT traffic, enable only when needed
-- Live configuration updates via MQTT
-- Automatic synchronization of whitelisted topics using the Miniserver configuration
-- Topic monitoring and processing feedback
-
-## UDP Communication
-
-The Relay accepts UDP messages on the configured port (default: 11884). Messages should be space-separated in one of these formats:
-
-```
-publish topic message    # Explicitly publish a message
-retain topic message    # Publish a retained message
-topic message          # Defaults to publish
-```
-
-Examples:
-```
-publish home/livingroom/light on
-retain home/temperature 22.5
-home/kitchen/light off    # Will be published without retain
-```
 
 ## UDP Message Format Details
 
@@ -1035,8 +1061,7 @@ publish [source=loxone;room=kitchen] home/light on
 retain [origin=ms1] home/status online
 ```
 
-Notes:
-- User properties are only sent when MQTT 5 is enabled. If you provide them while running in MQTT 3.1.x mode, they are ignored (with a log warning).
+Note:
 - Limitation: a topic must not start with a valid `[key=value;...]` block, since that prefix is interpreted as user properties.
 
 ### Common Examples
@@ -1067,7 +1092,7 @@ This project was inspired by and builds upon the work of several other projects:
 - [The folks at Loxberry](https://github.com/mschlenstedt/Loxberry): For the original idea and implementation, their relentless work for the Loxone Community and sheer masterful work on Loxberry and its main plugins
 - [JoDehli (PyLoxone, pyloxone-api)](https://github.com/JoDehli/PyLoxone): For the Loxone Miniserver communication protocol implementation I adapted the websocket listener from
 - [Alladdin](https://github.com/Alladdin): For his Loxone related reference implementation and research
-- [Node-Red-Contrib-Loxone](https://github.com/codmpm/node-red-contrib-loxone): For the Node-Red Loxone plugin, which made testing much easier and provided valueable insights in handling the websocket communication
+- [Node-Red-Contrib-Loxone](https://github.com/codmpm/node-red-contrib-loxone): For the Node-Red Loxone plugin, which made testing much easier and provided valuable insights in handling the websocket communication
 - [Loxone](https://www.loxone.com/enen/kb/api/): For building such a great home automation ecosystem and providing the openness to build upon it
 
 ## Contributing
@@ -1076,5 +1101,5 @@ Contributions are welcome! Please feel free to submit a Pull Request. For major 
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License.
 

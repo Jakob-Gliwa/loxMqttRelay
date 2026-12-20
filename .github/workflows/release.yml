@@ -25,7 +25,8 @@ env:
   IMAGE_NAME: ${{ vars.DOCKER_USERNAME }}/loxmqttrelay
 
 jobs:
-  # --- TEST STAGE (gate the release on green tests; mirrors ci.yml) ---
+  # --- TEST STAGE (gate the release on cargo audit, clippy and the tests;
+  # ci.yml additionally checks formatting and smoke-tests the image) ---
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -60,9 +61,8 @@ jobs:
   # someone tags v0.4.0 but forgets to bump the crate, the image would advertise
   # 0.4.0 while the relay reports 0.3.0. Fail the release loudly instead.
   #
-  # This used to compare three files - pyproject.toml, __init__.py and
-  # Cargo.toml - and needed a script to do it. Cargo.toml is now the only place
-  # the version is stated, so it is two lines of shell.
+  # Cargo.toml is the only place the version is stated, so the check is two
+  # lines of shell.
   version-check:
     runs-on: ubuntu-latest
     timeout-minutes: 5

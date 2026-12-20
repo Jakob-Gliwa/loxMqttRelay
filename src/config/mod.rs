@@ -85,14 +85,18 @@ pub(crate) struct BrokerConfig {
 pub(crate) struct MiniserverConfig {
     pub(crate) miniserver_ip: String,
     pub(crate) miniserver_port: i64,
-    /// How the connection is secured: `auto`, `loxonecloud`, `webpki`,
-    /// `pinned` or `off`. See `miniserver::endpoint`.
+    /// How the connection is secured: `auto`, `loxonecloud`,
+    /// `loxonecloud-offline`, `webpki`, `pinned` or `off`. See
+    /// `miniserver::endpoint`.
     pub(crate) miniserver_tls: String,
     /// What the Miniserver's certificate has to be issued for, as
     /// `*.{serial}.dyndns.loxonecloud.com`. `None` until the relay has learned
     /// it from the first connection and written it here.
     pub(crate) miniserver_serial: Option<String>,
-    /// For `pinned`: SHA-256 over the certificate's public key.
+    /// SHA-256 over a certificate's public key, in two roles. Under `pinned` it
+    /// is the operator's own pin, which the relay never writes. Under `auto`,
+    /// `loxonecloud` and `loxonecloud-offline` it is the key the relay remembers
+    /// itself (see `remember_miniserver_key`).
     pub(crate) miniserver_cert_sha256: Option<String>,
     pub(crate) miniserver_user: String,
     pub(crate) miniserver_pass: String,
@@ -100,6 +104,21 @@ pub(crate) struct MiniserverConfig {
 }
 
 impl MiniserverConfig {
+    /// `miniserver_tls` as the relay compares it: trimmed and lower-cased.
+    pub(crate) fn tls_mode(&self) -> String {
+        schema::normalize_tls_mode(&self.miniserver_tls)
+    }
+
+    /// Whether the mode verifies against Loxone Cloud, which is where the relay
+    /// remembers the certificate's key (`auto` only turns to it on port 443,
+    /// see `miniserver::endpoint`).
+    pub(crate) fn uses_loxone_cloud(&self) -> bool {
+        matches!(
+            self.tls_mode().as_str(),
+            "auto" | "loxonecloud" | "loxonecloud-offline"
+        )
+    }
+
     /// The configured serial, or `None` when it is unset or blank - the file
     /// spells an unset one as `""`.
     pub(crate) fn serial(&self) -> Option<&str> {
@@ -470,7 +489,8 @@ impl ConfigStore {
         let path = path.into();
         if !path.exists() {
             warn!(
-                "Config file not found, creating default config: {}",
+                "Config file not found, starting on the defaults; the file is written on \
+                 the first change: {}",
                 path.display()
             );
             return Ok(ConfigStore::new(path, AppConfig::default()));
@@ -562,11 +582,7 @@ impl ConfigStore {
         {
             let mut config = self.write();
             let miniserver = &mut config.miniserver;
-            let mode = crate::util::strip_space(&miniserver.miniserver_tls).to_ascii_lowercase();
-            if !matches!(
-                mode.as_str(),
-                "auto" | "loxonecloud" | "loxonecloud-offline"
-            ) {
+            if !miniserver.uses_loxone_cloud() {
                 return false;
             }
             let held = miniserver.cert_sha256().and_then(parse_sha256);
@@ -652,10 +668,12 @@ fn refuse(path: &Path, problems: usize) -> StartupAbort {
 
 /// The configuration as TOML text.
 ///
-/// Hand-rolled for one reason: the file is the operator's, and its layout should
-/// not shift because a serializer changed its mind about blank lines. The shapes
-/// are four - string, integer, boolean, array of strings - and the escaping is
-/// borrowed from a real serializer rather than guessed at.
+/// Only the fallback for a file that is missing or cannot be parsed: a save
+/// normally edits the operator's file in place (`edit_toml`), which keeps their
+/// comments and layout. Hand-rolled so a fresh file's layout is fixed and does
+/// not depend on a serializer's choices about blank lines. The shapes are four -
+/// string, integer, boolean, array of strings - and the escaping is spelled out
+/// in [`write_toml_string`].
 fn render_toml(document: &[(ConfigSection, Vec<(&'static str, CfgValue)>)]) -> String {
     let mut out = String::new();
     for (i, (section, entries)) in document.iter().enumerate() {
@@ -779,10 +797,10 @@ fn write_toml_value(out: &mut String, value: &CfgValue) {
 
 /// A TOML *basic* string - always, even where a literal one would be shorter.
 ///
-/// `toml::Value`'s own Display switches to a literal string (`'…'`) whenever
-/// that avoids an escape, so a filter pattern would have its quoting rewritten
-/// on the first save. The file is the operator's; a save should change the
-/// values they changed and nothing else.
+/// The TOML serializers (`toml`, `toml_edit`) switch to a literal string
+/// (`'…'`) whenever that avoids an escape, so a filter pattern would have its
+/// quoting rewritten on the first save. The file is the operator's; a save
+/// should change the values they changed and nothing else.
 fn write_toml_string(out: &mut String, text: &str) {
     out.push('"');
     for c in text.chars() {

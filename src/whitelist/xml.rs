@@ -86,9 +86,10 @@ pub(crate) fn extract_inputs(config_xml: &[u8]) -> Result<Vec<String>, SyncError
             }
             Ok(Event::End(e)) => {
                 // Close the innermost element of that name and discard whatever
-                // was left open inside it. This is the shape libxml2's recovery
-                // takes, and it is what lets an unclosed element cost only its
-                // own subtree rather than the rest of the file.
+                // was left open inside it. This is the shape a recovering XML
+                // parser (libxml2, say) takes, and it is what lets an unclosed
+                // element cost only its own subtree rather than the rest of the
+                // file.
                 let name = e.name();
                 if let Some(at) = open.iter().rposition(|frame| *frame.name == *name.as_ref()) {
                     vic_open -= open[at..].iter().filter(|frame| frame.vic).count();
@@ -98,7 +99,7 @@ pub(crate) fn extract_inputs(config_xml: &[u8]) -> Result<Vec<String>, SyncError
             Ok(Event::Eof) => break,
             Ok(_) => {}
             Err(e) => {
-                // Salvage, as `recover=True` did. Whatever was read before this
+                // Salvage rather than fail. Whatever was read before this
                 // point is still a valid part of the whitelist, and refusing all
                 // of it would fail closed and stop every forward.
                 warn!(
@@ -136,8 +137,9 @@ fn push_title(titles: &mut Vec<String>, element: &BytesStart<'_>) {
 
 /// One attribute's value, normalized the way an XML parser normalizes it.
 ///
-/// Two things quick-xml leaves to the caller that both libxml2 and pugixml do
-/// themselves, and that are therefore parity requirements rather than polish:
+/// Two things quick-xml leaves to the caller that XML parsers such as libxml2
+/// and pugixml do themselves. The file is read tolerantly, so both are
+/// requirements rather than polish:
 ///
 /// * A repeated attribute is not an error, and the *first* one wins. quick-xml's
 ///   attribute iterator checks for duplicates by default and fails the element;

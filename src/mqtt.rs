@@ -114,7 +114,7 @@ const UNDELIVERED_RING: usize = 32;
 /// there is nothing to retry, so the only thing owed to the operator is a
 /// truthful account of what was lost and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropReason {
+enum DropReason {
     /// There was no broker connection when the publish was attempted.
     Disconnected,
     /// The connection existed, but the publish did not make it onto the wire.
@@ -285,10 +285,10 @@ impl MqttShared {
         payload: &[u8],
         error: &PublishError,
         source: Option<SocketAddr>,
-    ) -> DropReason {
+    ) {
         if matches!(error.error, ClientError::NotConnected) {
             self.record_drop(topic, payload, DropReason::Disconnected, None, source);
-            return DropReason::Disconnected;
+            return;
         }
         self.record_drop(
             topic,
@@ -297,10 +297,10 @@ impl MqttShared {
             Some(&error.to_string()),
             source,
         );
-        DropReason::SendFailed
     }
 
-    /// Publish, or report why the message was lost. Never fails silently.
+    /// Publish, or log and remember why the message was lost. Never fails
+    /// silently.
     async fn deliver(
         &self,
         topic: ByteString,
@@ -309,10 +309,10 @@ impl MqttShared {
         qos: QoS,
         user_properties: Vec<(String, String)>,
         source: Option<SocketAddr>,
-    ) -> Option<DropReason> {
+    ) {
         let Some(client) = self.live_client() else {
             self.record_drop(&topic, &payload, DropReason::Disconnected, None, source);
-            return Some(DropReason::Disconnected);
+            return;
         };
         // Kept for the error path, where the log needs the same topic and
         // payload. Both clones are a refcount increment, not a copy.
@@ -325,9 +325,8 @@ impl MqttShared {
             user_properties,
         )
         .await;
-        match result {
-            Ok(()) => None,
-            Err(e) => Some(self.record_failure(&topic, &payload, &e, source)),
+        if let Err(e) = result {
+            self.record_failure(&topic, &payload, &e, source);
         }
     }
 
@@ -342,7 +341,7 @@ impl MqttShared {
         retain: bool,
         user_properties: Vec<(String, String)>,
         source: Option<SocketAddr>,
-    ) -> Option<DropReason> {
+    ) {
         self.deliver(
             topic,
             payload,
@@ -364,7 +363,7 @@ impl MqttShared {
     /// The PUBACK wait cannot stall a caller: glide bounds it with its
     /// `ack_timeout` (5s by default) and reports a timeout as an error, which is
     /// then logged and kept like any other lost publish.
-    pub(crate) async fn publish_status(&self, topic: &str, state: &str) -> Option<DropReason> {
+    pub(crate) async fn publish_status(&self, topic: &str, state: &str) {
         self.deliver(
             ByteString::from(topic),
             Bytes::copy_from_slice(state.as_bytes()),
@@ -376,7 +375,7 @@ impl MqttShared {
         .await
     }
 
-    /// Fire-and-forget publish for callers that hold the GIL and must not await.
+    /// Fire-and-forget publish for synchronous callers that cannot await.
     ///
     /// The disconnected case is settled here rather than in the spawned task, so
     /// the drop is visible to the caller as soon as this returns.
@@ -501,15 +500,6 @@ fn review_suback(topics: &[String], reasons: &[SubscribeAckReason]) -> &'static 
     STATUS_DEGRADED
 }
 
-/// Subscribes and republishes the status topic after every (re)connect.
-///
-/// This is what gmqtt's `on_connect` callback used to do. Glide restores
-/// subscriptions on a reconnect by itself, but only those its own registry
-/// knows, and that registry is filled from the SUBACKs of application
-/// subscribes - so the first pass here is what puts the filters in place at
-/// all. The later passes repeat a SUBSCRIBE glide has already sent, which the
-/// broker treats as a replacement; they are kept because this is also where
-/// the status topic is republished.
 /// The SUBSCRIBE entry for one filter.
 ///
 /// The relay's own control topics get two options the data topics do not.
@@ -531,6 +521,14 @@ fn subscription_for(topic: &str, control: &HashSet<String>) -> Subscription {
     }
 }
 
+/// Subscribes and republishes the status topic after every (re)connect.
+///
+/// Glide restores subscriptions on a reconnect by itself, but only those its
+/// own registry knows, and that registry is filled from the SUBACKs of
+/// application subscribes - so the first pass here is what puts the filters in
+/// place at all. The later passes repeat a SUBSCRIBE glide has already sent,
+/// which the broker treats as a replacement; they are kept because this is also
+/// where the status topic is republished.
 async fn resubscribe_loop(
     shared: Arc<MqttShared>,
     topics: Vec<String>,
@@ -594,7 +592,7 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// The split between control and data happens here, in Rust: a data message goes
 /// to [`Core::process_data`], and only the relay's own control topics reach
-/// [`ControlSink`]. Whether acting on one of those needs the GIL is the sink's
+/// [`ControlSink`]. What acting on one of those involves is the sink's
 /// business, not this worker's - which is what keeps the data path free of it.
 ///
 /// Sequential on purpose. Awaiting the egress means a slow Miniserver backs up
@@ -636,12 +634,7 @@ async fn ingress_worker(
             continue;
         }
 
-        if let Err(e) = control.dispatch(kind, &message.payload) {
-            error!(
-                "Dropped control message on '{}': {e}",
-                loggable(&message.topic)
-            );
-        }
+        control.dispatch(kind, &message.payload);
     }
 
     info!("MQTT ingress worker stopped");
@@ -660,9 +653,8 @@ pub(crate) fn status_topic_for(base_topic: &str) -> String {
 /// Holds what a connection is made from; the connection itself lives in
 /// [`MqttShared`], which the UDP listener and the control topics also publish
 /// through.
-pub struct MqttClient {
+pub(crate) struct MqttClient {
     shared: Arc<MqttShared>,
-    reconnect: RelayReconnect,
     broker_url: String,
     client_id_prefix: String,
     status_topic: String,
@@ -677,14 +669,10 @@ impl MqttClient {
     }
 }
 
-/// Everything [`connect_with`] needs, copied out of the client.
-///
-/// A separate struct so the connect can be driven from a task that outlives the
-/// call - and so the parameters can be built and inspected without opening a
-/// socket.
+/// Everything [`connect_with`] needs, copied out of the client and joined by
+/// the pieces the caller supplies (topics, core and control sink).
 pub(crate) struct ConnectParams {
     shared: Arc<MqttShared>,
-    reconnect: RelayReconnect,
     url: String,
     status_topic: String,
     client_id: ClientId,
@@ -700,7 +688,6 @@ pub(crate) struct ConnectParams {
 pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError> {
     let ConnectParams {
         shared,
-        reconnect,
         url,
         status_topic,
         client_id,
@@ -722,7 +709,7 @@ pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError
     let mut builder = ClientBuilder::new(&url)
         .map_err(|e| RelayError::Mqtt(format!("invalid broker url '{url}': {e}")))?
         .inbound_sink(tx)
-        .reconnect(reconnect)
+        .reconnect(RelayReconnect::new())
         .lifecycle(ConnectSignal {
             shared: Arc::clone(&shared),
             notify: Arc::clone(&notify),
@@ -803,7 +790,6 @@ impl MqttClient {
     ) -> ConnectParams {
         ConnectParams {
             shared: Arc::clone(&self.shared),
-            reconnect: self.reconnect,
             url: self.broker_url.clone(),
             status_topic: self.status_topic.clone(),
             client_id: ClientId::from_prefix(&self.client_id_prefix),
@@ -827,7 +813,7 @@ impl MqttClient {
     pub(crate) fn build(config: &AppConfig) -> Result<Self, RelayError> {
         let broker = &config.broker;
         // Glide appends a UUID, so the configured id acts as a prefix. That keeps
-        // ids unique across restarts, like the old timestamp suffix did.
+        // ids unique across restarts.
         let credentials = broker
             .user
             .clone()
@@ -840,7 +826,6 @@ impl MqttClient {
 
         Ok(MqttClient {
             shared: Arc::new(MqttShared::new()),
-            reconnect: RelayReconnect::new(),
             broker_url: format!("{scheme}://{}:{}", broker.host, broker.port),
             client_id_prefix: broker.client_id.clone(),
             status_topic: status_topic_for(&config.general.base_topic),
@@ -1025,7 +1010,7 @@ mod tests {
         let client = unconnected();
         let shared = client.shared();
 
-        let dropped = shared
+        shared
             .publish(
                 ByteString::from_static("some/topic"),
                 Bytes::from_static(b"value"),
@@ -1034,10 +1019,6 @@ mod tests {
                 None,
             )
             .await;
-        assert_eq!(
-            dropped.map(DropReason::as_str),
-            Some("broker not connected")
-        );
         assert_eq!(
             shared.take_undelivered(),
             vec![(
@@ -1256,13 +1237,8 @@ mod tests {
     struct RecordingSink(Mutex<Vec<crate::process::ControlTopic>>);
 
     impl ControlSink for RecordingSink {
-        fn dispatch(
-            &self,
-            kind: crate::process::ControlTopic,
-            _payload: &[u8],
-        ) -> Result<(), String> {
+        fn dispatch(&self, kind: crate::process::ControlTopic, _payload: &[u8]) {
             lock_recover(&self.0).push(kind);
-            Ok(())
         }
     }
 

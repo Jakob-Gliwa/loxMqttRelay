@@ -16,7 +16,7 @@ use tokio::sync::watch;
 
 use crate::config::value::CfgValue;
 use crate::config::{ConfigSection, ConfigStore, ListMode};
-use crate::control::{ControlSink, NativeControlSink};
+use crate::control::{ControlHandler, ControlSink};
 use crate::error::RelayError;
 use crate::miniserver::{LoxEgress, MiniserverClient};
 use crate::mqtt::MqttClient;
@@ -49,9 +49,8 @@ pub struct Relay {
 impl Relay {
     /// Build every component from the loaded configuration.
     ///
-    /// Ordered the way `MQTTRelay.__init__` was, and for the same reason: both
-    /// clients own connection state the core shares, so they have to exist
-    /// before it does.
+    /// Ordered by what depends on what: both clients own connection state the
+    /// core shares, so they have to exist before it does.
     pub fn build(config: Arc<ConfigStore>, signals: Signals) -> Result<Self, RelayError> {
         let snapshot = config.snapshot();
         let topics = MqttTopics::from_base(&snapshot.general.base_topic);
@@ -136,7 +135,6 @@ impl Relay {
         crate::miniserver::connect_with(
             self.miniserver.shared(),
             self.miniserver.connect_config(),
-            self.miniserver.url(),
             Arc::new(self.signals.clone()),
         )
         .await?;
@@ -145,7 +143,7 @@ impl Relay {
 
         self.handle_miniserver_sync().await;
 
-        let control: Arc<dyn ControlSink> = Arc::new(NativeControlSink::new(
+        let control: Arc<dyn ControlSink> = Arc::new(ControlHandler::new(
             Arc::clone(&self.config),
             self.mqtt.shared(),
             self.topics.config_response.clone(),
@@ -239,10 +237,11 @@ impl Relay {
     /// Say what was lost during this run, if anything was.
     ///
     /// Each loss was already logged as it happened, at WARNING, with everything
-    /// in it. This is the count, at the one moment it can be complete - and it
-    /// is what makes the two bounded rings worth keeping: they are a diagnostic,
-    /// and a diagnostic nothing ever reads is just a memory leak with good
-    /// intentions.
+    /// in it. This is the summary at shutdown - and it is what makes the two
+    /// bounded rings worth keeping: they are a diagnostic, and a diagnostic
+    /// nothing ever reads is just a memory leak with good intentions. The rings
+    /// hold only the most recent losses, so the counts are of what they kept,
+    /// not of everything that was lost.
     fn report_losses(&self) {
         let publishes = self.mqtt.shared().take_undelivered();
         let writes = self.miniserver.shared().take_undelivered();
@@ -250,10 +249,9 @@ impl Relay {
             return;
         }
         warn!(
-            "Messages were lost during this run: {} MQTT publish(es) and {} Miniserver write(s) \
-             could not be delivered. The last {} and {} of each are above, at WARNING.",
-            publishes.len(),
-            writes.len(),
+            "Messages were lost during this run: at least {} MQTT publish(es) and {} \
+             Miniserver write(s) could not be delivered. Each was logged above, at WARNING; \
+             only the most recent ones are counted here.",
             publishes.len(),
             writes.len()
         );
@@ -410,7 +408,7 @@ mod tests {
     /// The order the relay subscribes in is the order the SUBACK reasons come
     /// back in, so `review_suback` reads them against this list.
     #[test]
-    fn the_subscription_order_is_the_one_main_py_used() {
+    fn the_subscriptions_are_the_config_topics_then_the_startup_event() {
         let topics = MqttTopics::from_base("r/");
         assert_eq!(
             topics.subscriptions(),

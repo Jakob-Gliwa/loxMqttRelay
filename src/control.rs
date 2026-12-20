@@ -26,12 +26,9 @@ use crate::util::loggable;
 
 /// Somewhere a recognised control topic can be acted on.
 pub(crate) trait ControlSink: Send + Sync {
-    /// Act on one control topic.
-    ///
-    /// Reports failure as text rather than as an error type: the caller only
-    /// logs it, next to the topic the message arrived on, and implementors do
-    /// not share an error type.
-    fn dispatch(&self, kind: ControlTopic, payload: &[u8]) -> Result<(), String>;
+    /// Act on one control topic. Failures are logged by the implementor; there
+    /// is nothing the caller could do about one.
+    fn dispatch(&self, kind: ControlTopic, payload: &[u8]);
 }
 
 /// The four actions a control topic can trigger.
@@ -41,21 +38,21 @@ pub(crate) trait ControlSink: Send + Sync {
 /// `restart: true`, so the re-exec happens once the runtime has been shut down
 /// rather than from inside the message path. Nothing here can fail in a way the
 /// caller could act on, which is why it never reports anything.
-pub(crate) struct NativeControlSink {
+pub(crate) struct ControlHandler {
     config: Arc<ConfigStore>,
     mqtt: Arc<MqttShared>,
     config_response: String,
     signals: Signals,
 }
 
-impl NativeControlSink {
+impl ControlHandler {
     pub(crate) fn new(
         config: Arc<ConfigStore>,
         mqtt: Arc<MqttShared>,
         config_response: String,
         signals: Signals,
     ) -> Self {
-        NativeControlSink {
+        ControlHandler {
             config,
             mqtt,
             config_response,
@@ -64,8 +61,8 @@ impl NativeControlSink {
     }
 }
 
-impl ControlSink for NativeControlSink {
-    fn dispatch(&self, kind: ControlTopic, payload: &[u8]) -> Result<(), String> {
+impl ControlSink for ControlHandler {
+    fn dispatch(&self, kind: ControlTopic, payload: &[u8]) {
         match kind {
             ControlTopic::MiniserverStartup => {
                 if self.config.snapshot().miniserver.sync_with_miniserver {
@@ -111,7 +108,6 @@ impl ControlSink for NativeControlSink {
                 self.signals.request_stop("configuration changed", true);
             }
         }
-        Ok(())
     }
 }
 
@@ -124,7 +120,7 @@ mod tests {
     const RESPONSE: &str = "myrelay/config/response";
 
     struct Harness {
-        sink: NativeControlSink,
+        sink: ControlHandler,
         config: Arc<ConfigStore>,
         mqtt: Arc<MqttShared>,
         signals: Signals,
@@ -143,7 +139,7 @@ mod tests {
             let mqtt = Arc::new(MqttShared::new());
             let (signals, stop) = Signals::new();
             Harness {
-                sink: NativeControlSink::new(
+                sink: ControlHandler::new(
                     Arc::clone(&config),
                     Arc::clone(&mqtt),
                     RESPONSE.to_owned(),
@@ -158,7 +154,7 @@ mod tests {
         }
 
         fn dispatch(&self, kind: ControlTopic, payload: &[u8]) {
-            self.sink.dispatch(kind, payload).expect("never reports");
+            self.sink.dispatch(kind, payload);
         }
 
         /// What a `config/get` tried to publish.

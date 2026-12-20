@@ -68,10 +68,10 @@ fn arch() -> String {
 
 /// Which instruction sets this CPU actually has.
 ///
-/// Replaces the whole `/proc/cpuinfo` + `sysctl` + `wmic` block that
-/// `utils.has_avx2` needed, because std can simply ask. Reported rather than
-/// acted on: the AVX2 decision is made by the launcher, before this process
-/// starts, and this line is how you tell which of the two you got.
+/// Asked of std directly rather than read from `/proc/cpuinfo` or `sysctl`.
+/// Reported rather than acted on: the AVX2 decision is made by the launcher,
+/// before this process starts, and this line is how you tell which of the two
+/// you got.
 fn cpu_features() -> String {
     #[cfg(target_arch = "x86_64")]
     {

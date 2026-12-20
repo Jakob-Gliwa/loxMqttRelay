@@ -58,11 +58,11 @@ type UserProperties = Vec<(String, String)>;
 // Text handling
 // ---------------------------------------------------------------------------
 
-/// `bytes.decode('utf-8', errors='ignore')`.
+/// Decode UTF-8, dropping every byte that is not part of a valid sequence.
 ///
 /// Not `String::from_utf8_lossy`: that substitutes U+FFFD, which would put a
 /// character into the topic or the payload that the Miniserver never sent.
-/// `errors='ignore'` drops the offending bytes instead, and so does this.
+/// This drops the offending bytes instead.
 fn decode_utf8_ignore(data: &[u8]) -> Cow<'_, str> {
     match std::str::from_utf8(data) {
         Ok(text) => Cow::Borrowed(text),
@@ -361,7 +361,7 @@ fn host_part(address: &str) -> &str {
 /// same sender rather than two strings that happen to disagree.
 ///
 /// IPv6 results are rejected rather than added to the allowlist: the UDP
-/// listener binds `0.0.0.0` only (see [`UdpListener::start`]), so a sender
+/// listener binds `0.0.0.0` only (see [`start_with`]), so a sender
 /// address that resolved to IPv6 can never actually show up on that socket. An
 /// allowlist that quietly included it would look configured while staying
 /// deaf forever - clearer to say so at resolution time and treat the host as
@@ -450,8 +450,8 @@ fn is_non_public_v4(addr: Ipv4Addr) -> bool {
         .any(|(net, prefix)| in_prefix(&octets, &net.octets(), *prefix))
 }
 
-/// [`is_non_public_v4`]'s counterpart, following `ipaddress.IPv6Address.is_private`,
-/// including its delegation for IPv4-mapped addresses.
+/// [`is_non_public_v4`]'s counterpart for IPv6: the same notion of "not a public
+/// address", including the delegation of IPv4-mapped addresses to the IPv4 check.
 fn is_non_public_v6(addr: Ipv6Addr) -> bool {
     const NETS: &[(Ipv6Addr, u32)] = &[
         (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1), 128),
@@ -517,8 +517,8 @@ fn warn_about_public_addresses(addresses: &HashSet<IpAddr>) {
     );
 }
 
-/// Addresses as one comma-separated line, ordered by their text form:
-/// by their text form, not numerically.
+/// Addresses as one comma-separated line, ordered by their text form,
+/// not numerically.
 fn sorted_listing(addresses: impl Iterator<Item = IpAddr>) -> String {
     let mut sorted: Vec<String> = addresses.map(|addr| addr.to_string()).collect();
     sorted.sort_unstable();
@@ -782,8 +782,7 @@ impl Backlog {
 ///
 /// The publish is spawned rather than awaited: it can block on the client's
 /// command channel, and a socket that stops being read is a socket that loses
-/// datagrams in the kernel buffer. The asyncio version spawned a task per
-/// datagram for the same reason.
+/// datagrams in the kernel buffer.
 fn handle_datagram(
     shared: &Arc<MqttShared>,
     reserved: &HashSet<String>,
@@ -842,8 +841,8 @@ fn handle_datagram(
     // gone. Nothing retries it - QoS 0, no outbox - so that line is all that is
     // left of the command the Miniserver sent.
     tokio::spawn(async move {
-        // The reason is not read here: record_drop has already logged it.
-        let _ = shared
+        // A loss is logged and remembered by the publish itself.
+        shared
             .publish(topic, payload, retain, properties, Some(addr))
             .await;
         drop(permit);
@@ -892,7 +891,7 @@ async fn serve(
 /// can leave a permit behind (see there), and a permit outliving its run would
 /// end the next one on its first poll.
 ///
-/// [`stop`]: UdpServer::stop
+/// [`stop`]: UdpServer::signal_stop
 pub(crate) struct Running {
     shutdown: Arc<Notify>,
     task: JoinHandle<()>,
@@ -908,8 +907,9 @@ impl Running {
 
 /// The relay's UDP listener.
 ///
-/// Construct it alongside the MQTT client, then [`UdpServer::start`] once the
-/// broker connection is up and [`UdpServer::stop`] on shutdown.
+/// Construct it alongside the MQTT client, then start it with [`start_with`]
+/// once the broker connection is up and end it with [`UdpServer::signal_stop`]
+/// and [`stop_with`] on shutdown.
 pub(crate) struct UdpServer {
     shared: Arc<MqttShared>,
     port: u16,
@@ -1057,7 +1057,8 @@ impl UdpServer {
     pub(crate) fn build(config: &AppConfig, shared: Arc<MqttShared>) -> Self {
         UdpServer {
             shared,
-            port: u16::try_from(config.udp.udp_in_port).unwrap_or(11884),
+            port: u16::try_from(config.udp.udp_in_port)
+                .expect("udp_in_port is validated to 1..=65535"),
             miniserver_ip: config.miniserver.miniserver_ip.clone(),
             allowed_sources: config.udp.udp_allowed_sources.clone(),
             filter_enabled: config.udp.udp_source_filter_enabled,
@@ -1242,13 +1243,13 @@ mod tests {
         // set is not `char::is_whitespace`: the four ASCII separators below are
         // missing from it, and a Miniserver that sends one would otherwise get
         // a topic with a control character embedded in it.
-        const PY_SPACE: &[char] = &[
+        const SEPARATORS: &[char] = &[
             '\u{9}', '\u{a}', '\u{b}', '\u{c}', '\u{d}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{1f}',
             '\u{20}', '\u{85}', '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}',
             '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}',
             '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
         ];
-        for c in PY_SPACE {
+        for c in SEPARATORS {
             assert!(is_space(*c), "U+{:04X} has to split", *c as u32);
             assert_eq!(
                 parse(&format!("publish{c}topic{c}payload")),
@@ -1492,8 +1493,7 @@ mod tests {
 
     #[test]
     fn invalid_utf8_is_dropped_rather_than_replaced() {
-        // What `errors='ignore'` does: the bad byte disappears, and no U+FFFD
-        // is invented in its place.
+        // The bad byte disappears, and no U+FFFD is invented in its place.
         assert_eq!(decode_utf8_ignore(b"topic v\xffalue"), "topic value");
         assert_eq!(decode_utf8_ignore(b"\xff\xfe"), "");
         assert_eq!(decode_utf8_ignore("gültig".as_bytes()), "gültig");

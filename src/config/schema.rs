@@ -126,6 +126,11 @@ pub(crate) enum Check {
     Sha256,
 }
 
+/// `miniserver_tls` as the relay compares it: trimmed and lower-cased.
+pub(crate) fn normalize_tls_mode(text: &str) -> String {
+    crate::util::strip_space(text).to_ascii_lowercase()
+}
+
 /// How the Miniserver connection is secured; see `miniserver::endpoint`.
 pub(crate) const MINISERVER_TLS_MODES: [&str; 6] = [
     "auto",

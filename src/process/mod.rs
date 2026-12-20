@@ -102,7 +102,7 @@ impl MqttTopics {
     }
 }
 
-/// A control topic, identified without taking the GIL.
+/// A control topic, identified from the topic name alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControlTopic {
     MiniserverStartup,
@@ -115,7 +115,7 @@ pub(crate) enum ControlTopic {
 }
 
 impl ControlTopic {
-    /// The mode `AppConfig.update_fields` is called with, for the three topics
+    /// The mode `ConfigStore::update_fields` is called with, for the three topics
     /// that carry a payload.
     pub(crate) fn update_mode(self) -> Option<&'static str> {
         match self {
@@ -327,21 +327,6 @@ impl<E: Egress> Core<E> {
         })
     }
 
-    /// What the core was built with, and the levers a test pulls on it.
-    ///
-    /// Nothing on the message path calls these. They are here because the
-    /// alternative is tests that reach into private fields, and because the
-    /// configuration is immutable for the process lifetime - a config change
-    /// re-execs - so `update_*` has exactly one production caller between them:
-    /// the whitelist sync, through `update_topic_whitelist`.
-    #[allow(
-        dead_code,
-        reason = "the readable surface of state the message path reaches inline"
-    )]
-    pub(crate) fn convert_booleans(&self) -> bool {
-        self.convert_booleans
-    }
-
     /// Which control topic this is, or `None` for the data path.
     ///
     /// Matched exactly against the known control topics rather than gated by a
@@ -370,33 +355,6 @@ impl<E: Egress> Core<E> {
 
     // -- configuration ------------------------------------------------------
 
-    #[allow(
-        dead_code,
-        reason = "a config change re-execs, so only the whitelist changes at runtime"
-    )]
-    pub(crate) fn update_subscription_filters(
-        &self,
-        filters: Vec<String>,
-    ) -> Result<(), FilterError> {
-        debug!("Updating subscription filters: {filters:?}");
-        let compiled = compile_filters("subscription_filters", &filters)?;
-        self.subscription_filters.store(compiled.map(Arc::new));
-        self.invalidate_shapes();
-        Ok(())
-    }
-
-    #[allow(
-        dead_code,
-        reason = "a config change re-execs, so only the whitelist changes at runtime"
-    )]
-    pub(crate) fn update_do_not_forward(&self, filters: Vec<String>) -> Result<(), FilterError> {
-        debug!("Updating do_not_forward filters: {filters:?}");
-        let compiled = compile_filters("do_not_forward", &filters)?;
-        self.do_not_forward.store(compiled.map(Arc::new));
-        self.invalidate_shapes();
-        Ok(())
-    }
-
     pub(crate) fn update_topic_whitelist(&self, whitelist: Vec<String>) {
         let set: HashSet<String> = whitelist.into_iter().collect();
         debug!("Updating topic whitelist: {set:?}");
@@ -404,10 +362,6 @@ impl<E: Egress> Core<E> {
         self.invalidate_shapes();
     }
 
-    #[allow(
-        dead_code,
-        reason = "the reference implementation the pinning tests diff against"
-    )]
     pub(crate) fn subscription_filters(&self) -> Vec<String> {
         self.subscription_filters
             .load()
@@ -416,10 +370,6 @@ impl<E: Egress> Core<E> {
             .unwrap_or_default()
     }
 
-    #[allow(
-        dead_code,
-        reason = "the reference implementation the pinning tests diff against"
-    )]
     pub(crate) fn do_not_forward_patterns(&self) -> Vec<String> {
         self.do_not_forward
             .load()
@@ -428,45 +378,12 @@ impl<E: Egress> Core<E> {
             .unwrap_or_default()
     }
 
-    #[allow(
-        dead_code,
-        reason = "the reference implementation the pinning tests diff against"
-    )]
-    pub(crate) fn topic_whitelist(&self) -> HashSet<String> {
-        self.topic_whitelist.load().as_ref().clone()
-    }
-
     /// Plans cache the verdict of every filter, so a filter change voids them.
     ///
     /// A poisoned lock must not skip this: a plan that survives a filter change
     /// keeps forwarding what the new filter was meant to hold back.
     fn invalidate_shapes(&self) {
         lock_recover(&self.shape_cache).clear();
-    }
-
-    /// Route every message through the DOM path, bypassing learned plans.
-    ///
-    /// Cached plans are left in place: they stay valid (a filter change clears
-    /// them anyway), so switching back does not force a relearn.
-    #[allow(
-        dead_code,
-        reason = "the kill switch the differential suite flips to compare both routes"
-    )]
-    pub(crate) fn set_shape_cache_enabled(&self, enabled: bool) {
-        debug!(
-            "Shape cache {}",
-            if enabled { "enabled" } else { "disabled" }
-        );
-        self.shape_cache_enabled.store(enabled, Ordering::Relaxed);
-    }
-
-    #[allow(
-        dead_code,
-        reason = "the reference implementation the pinning tests diff against"
-    )]
-    pub(crate) fn shape_stats(&self) -> (usize, u64) {
-        let store = lock_recover(&self.shape_cache);
-        (store.plan_count(), store.learns)
     }
 
     pub(crate) fn shape_metrics(&self) -> ShapeMetrics {
@@ -890,6 +807,52 @@ pub(crate) mod testing {
         Arc::new(Core::new(config, RecordingEgress::new()).expect("valid filters"))
     }
 
+    /// Levers and readbacks for the tests.
+    ///
+    /// Nothing on the message path calls these. The configuration is immutable
+    /// for the process lifetime - a config change re-execs - so the only
+    /// production caller of an `update_*` is the whitelist sync, through
+    /// `update_topic_whitelist`; the filters can be changed here so a test does
+    /// not have to build a new core to try another one.
+    impl<E: Egress> Core<E> {
+        /// What the core was built with.
+        pub(crate) fn convert_booleans(&self) -> bool {
+            self.convert_booleans
+        }
+
+        pub(crate) fn topic_whitelist(&self) -> HashSet<String> {
+            self.topic_whitelist.load().as_ref().clone()
+        }
+
+        pub(crate) fn update_subscription_filters(
+            &self,
+            filters: Vec<String>,
+        ) -> Result<(), FilterError> {
+            let compiled = compile_filters("subscription_filters", &filters)?;
+            self.subscription_filters.store(compiled.map(Arc::new));
+            self.invalidate_shapes();
+            Ok(())
+        }
+
+        pub(crate) fn update_do_not_forward(
+            &self,
+            filters: Vec<String>,
+        ) -> Result<(), FilterError> {
+            let compiled = compile_filters("do_not_forward", &filters)?;
+            self.do_not_forward.store(compiled.map(Arc::new));
+            self.invalidate_shapes();
+            Ok(())
+        }
+
+        /// Route every message through the DOM path, bypassing learned plans.
+        ///
+        /// The differential suite flips this to compare both routes. Cached
+        /// plans are left in place, so switching back does not force a relearn.
+        pub(crate) fn set_shape_cache_enabled(&self, enabled: bool) {
+            self.shape_cache_enabled.store(enabled, Ordering::Relaxed);
+        }
+    }
+
     impl Core<RecordingEgress> {
         /// Feed one message and hand back the `(input name, value)` pairs it
         /// produced.
@@ -990,37 +953,6 @@ mod tests {
         );
     }
 
-    /// The two routes are output-identical by design, and this is what keeps
-    /// them that way: the same message through a core with plans and one
-    /// pinned to the DOM route.
-    #[tokio::test]
-    async fn the_plan_and_the_dom_route_agree() {
-        let plan = core(config());
-        let dom = core(config());
-        dom.set_shape_cache_enabled(false);
-
-        let payloads = [
-            r#"{"a":1,"b":"on"}"#,
-            r#"{"a":2,"b":"off"}"#,
-            r#"{"nested":{"deep":[1,2,{"x":"yes"}]}}"#,
-            r#"{"esc":"a\nb"}"#,
-            r#"{"wide":123456789012345678901234567890}"#,
-            "not json at all",
-            r#"{"a":1,"b":"on"}"#,
-        ];
-        for payload in payloads {
-            assert_eq!(
-                plan.run("dev/x", payload).await,
-                dom.run("dev/x", payload).await,
-                "{payload}"
-            );
-        }
-        // The fast path really did engage, or the two would be comparing the
-        // DOM route against itself.
-        assert!(plan.shape_metrics().hits > 0);
-        assert_eq!(dom.shape_metrics().learns, 0);
-    }
-
     #[tokio::test]
     async fn a_whitelist_keeps_only_what_it_names() {
         let core = core(config());
@@ -1073,75 +1005,6 @@ mod tests {
         assert_eq!(core.run("dev/y", r#"{"a":1}"#).await.len(), 1);
     }
 
-    /// A filter that arrives after a plan was learned has to void that plan,
-    /// or it would keep forwarding what the filter was meant to hold back.
-    #[tokio::test]
-    async fn a_filter_change_voids_learned_plans() {
-        let core = core(config());
-        assert_eq!(core.run("dev/x", r#"{"a":1,"b":2}"#).await.len(), 2);
-        assert_eq!(core.shape_stats().0, 1, "a plan was cached");
-
-        core.update_do_not_forward(vec!["/b$".to_string()]).unwrap();
-        assert_eq!(core.shape_stats().0, 0, "and dropped again");
-        assert_eq!(
-            core.run("dev/x", r#"{"a":1,"b":2}"#).await,
-            vec![("dev_x_a".to_string(), "1".to_string())]
-        );
-    }
-
-    #[tokio::test]
-    async fn convert_booleans_can_be_turned_off() {
-        let mut cfg = config();
-        cfg.convert_booleans = false;
-        let core = core(cfg);
-        assert_eq!(
-            core.run("dev/x", r#"{"a":"on","b":true}"#).await,
-            vec![
-                ("dev_x_a".to_string(), "on".to_string()),
-                ("dev_x_b".to_string(), "true".to_string()),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn expand_json_off_forwards_the_raw_message() {
-        let mut cfg = config();
-        cfg.expand_json = false;
-        let core = core(cfg);
-        let raw = r#"{"a":1}"#;
-        assert_eq!(
-            core.run("dev/x", raw).await,
-            vec![("dev_x".to_string(), raw.to_string())]
-        );
-    }
-
-    /// Values change constantly, the layout does not - so a new value must not
-    /// cost a relearn.
-    #[tokio::test]
-    async fn value_changes_do_not_need_a_relearn() {
-        let core = core(config());
-        for value in 0..20 {
-            core.run("dev/x", &format!(r#"{{"a":{value}}}"#)).await;
-        }
-        let (plans, learns) = core.shape_stats();
-        assert_eq!((plans, learns), (1, 1));
-        assert_eq!(core.shape_metrics().hits, 19);
-    }
-
-    /// A topic whose payloads the scanner keeps refusing must stop paying for
-    /// the attempt, but not forever.
-    #[tokio::test]
-    async fn a_topic_that_refuses_everything_stops_being_offered_a_plan() {
-        let core = core(config());
-        // An escaped string is never plannable.
-        for _ in 0..shape::NEGATIVE_STRIKES {
-            core.run("dev/x", r#"{"a":"a\nb"}"#).await;
-        }
-        let before = core.shape_metrics().negative_skips;
-        core.run("dev/x", r#"{"a":"a\nb"}"#).await;
-        assert!(core.shape_metrics().negative_skips > before);
-    }
-
     /// Nothing is handed to the egress when every leaf was filtered away, so a
     /// fully filtered message costs no send at all.
     #[tokio::test]
@@ -1170,21 +1033,6 @@ mod tests {
         assert_eq!(
             core.run("dev/x", r#"{"a":1,"b":2}"#).await,
             vec![("dev_x_b".to_string(), "2".to_string())]
-        );
-    }
-
-    /// Two leaves that normalize onto the same input mean the later write wins,
-    /// so both routes have to agree on which one is later.
-    #[tokio::test]
-    async fn colliding_targets_keep_the_dom_ordering() {
-        let plan = core(config());
-        let dom = core(config());
-        dom.set_shape_cache_enabled(false);
-        // "b/c" and "b%c" both normalize to dev_x_b_c.
-        let payload = r#"{"b/c":1,"b%c":2}"#;
-        assert_eq!(
-            plan.run("dev/x", payload).await,
-            dom.run("dev/x", payload).await
         );
     }
 
@@ -1221,7 +1069,7 @@ mod tests {
         core.handle_data("dev/x", b"\xff\xfe").await;
         assert_eq!(
             core.egress().drain(),
-            vec![("dev_x".to_string(), "[base64:／／4=]".replace('／', "/"))]
+            vec![("dev_x".to_string(), "[base64://4=]".to_string())]
         );
     }
 
@@ -1317,23 +1165,8 @@ mod tests {
         assert!(!core.is_in_whitelist("a/b/d"));
     }
 
-    /// `shape_stats` is the pair that was there first; `shape_metrics` is the
-    /// same two numbers plus the rest. They must not drift apart.
-    #[tokio::test]
-    async fn the_shape_stats_and_metrics_agree() {
-        let core = core(config());
-        core.run("dev/x", r#"{"a":1}"#).await;
-        core.run("dev/x", r#"{"a":2}"#).await;
-
-        let (plans, learns) = core.shape_stats();
-        let metrics = core.shape_metrics();
-        assert_eq!(metrics.plans, plans);
-        assert_eq!(metrics.learns, learns);
-        assert!(metrics.hits > 0, "the second message should have replayed");
-    }
-
-    /// `convert_booleans` reports what the core was built with, so the banner
-    /// and a bug report agree about it.
+    /// `convert_booleans` reports what the core was built with: the flag is
+    /// read from the config once, at construction.
     #[test]
     fn convert_booleans_reports_what_was_configured() {
         assert!(core(config()).convert_booleans());

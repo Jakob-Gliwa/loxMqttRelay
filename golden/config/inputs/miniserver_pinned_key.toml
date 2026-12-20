@@ -1,0 +1,5 @@
+[miniserver]
+miniserver_ip = "192.168.1.10"
+miniserver_port = 443
+miniserver_tls = "pinned"
+miniserver_cert_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

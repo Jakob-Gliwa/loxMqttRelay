@@ -73,8 +73,6 @@ jobs:
       - name: Build the relay binaries
         run: cargo build --release --locked --bin loxmqttrelay-relay --bin loxmqttrelay
 
-
-
   # --- BUILD STAGE (one native runner per platform, no QEMU) ---
   build:
     needs: [test]
@@ -116,7 +114,7 @@ jobs:
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       # PR: prove it compiles on this platform - including both Rust variants and
-      # the extension check in the Dockerfile - and never push.
+      # the `ldd` static-linkage check in the Dockerfile - and never push.
       - name: Build image (PR validation, no push)
         if: github.event_name == 'pull_request'
         uses: docker/build-push-action@v7

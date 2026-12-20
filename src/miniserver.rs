@@ -6,10 +6,10 @@
 //! connection through [`LoxEgress`] and never sees this module.
 //!
 //! Lifecycle events leave the crate's reader task immediately, through a
-//! channel to [`lifecycle_worker`]. That indirection was originally there to
-//! keep the GIL off the reader; it stays because a resync after a reconnect
-//! downloads the whole Miniserver configuration, and doing that from inside the
-//! websocket's own callback would stall the connection it belongs to.
+//! channel to [`lifecycle_worker`]. That indirection exists because a resync
+//! after a reconnect downloads the whole Miniserver configuration, and doing
+//! that from inside the websocket's own callback would stall the connection it
+//! belongs to.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -209,7 +209,7 @@ impl LoxEgress {
 
 impl Egress for LoxEgress {
     fn connected(&self) -> bool {
-        self.shared.state() == ConnState::Connected
+        self.shared.connected()
     }
 
     async fn send(&self, uuid: &str, value: &str) -> Result<(), EgressError> {
@@ -319,7 +319,7 @@ fn endpoint(ip: &str, miniserver: &MiniserverConfig) -> Result<Endpoint, RelayEr
             ));
         }
     };
-    let mode = crate::util::strip_space(&miniserver.miniserver_tls).to_ascii_lowercase();
+    let mode = miniserver.tls_mode();
 
     // Under `loxonecloud` the fingerprint is the key the relay remembered, so
     // it belongs there too; `webpki` and `off` have no use for one.
@@ -462,13 +462,15 @@ impl MiniserverClient {
 pub(crate) async fn connect_with(
     shared: Arc<MsShared>,
     cfg: ConnectConfig,
-    url: String,
     resync: Arc<dyn crate::signals::ResyncTrigger>,
 ) -> Result<(), RelayError> {
     let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_DEPTH);
     tokio::spawn(lifecycle_worker(events_rx, resync));
 
-    info!("Connecting to the Miniserver websocket at {url}");
+    info!(
+        "Connecting to the Miniserver websocket at {}",
+        cfg.loxone_url
+    );
     let client = LoxClient::connect(cfg, RelayHandler { events: events_tx })
         .await
         .map_err(|e| RelayError::Miniserver(explain_connect_error(&e)))?;
@@ -493,10 +495,6 @@ impl MiniserverClient {
                 self.password.clone(),
             )
         }
-    }
-
-    pub(crate) fn url(&self) -> String {
-        self.endpoint.url.clone()
     }
 
     /// The websocket client as the relay builds it, from the loaded configuration.

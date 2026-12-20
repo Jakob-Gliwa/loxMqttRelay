@@ -1,7 +1,7 @@
 //! The config module, checked against `golden/config/`.
 //!
-//! That directory is the specification: 40 documents and 41 control-topic
-//! updates, each paired with exactly what the relay does with it. It is data
+//! That directory is the specification: documents and control-topic updates,
+//! each paired with exactly what the relay does with it. It is data
 //! rather than assertions because what is being pinned is a few hundred error
 //! strings, their order and the exact bytes of two output formats - all of
 //! which are easier to read and extend as files. See the README there.

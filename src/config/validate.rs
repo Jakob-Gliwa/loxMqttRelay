@@ -12,6 +12,7 @@
 
 use crate::config::schema::{
     Check, ConfigSection, FieldKind, FieldSpec, MAX_CACHE_SIZE, MINISERVER_TLS_MODES, field,
+    normalize_tls_mode,
 };
 use crate::config::value::CfgValue;
 use crate::util::strip_space;
@@ -129,9 +130,7 @@ pub(crate) fn value_problem(name: &str, checks: &[Check], value: &CfgValue) -> O
             Check::Serial => value.as_str().and_then(|s| serial_problem(name, s)),
             Check::MiniserverTls => value
                 .as_str()
-                .filter(|s| {
-                    !MINISERVER_TLS_MODES.contains(&strip_space(s).to_ascii_lowercase().as_str())
-                })
+                .filter(|s| !MINISERVER_TLS_MODES.contains(&normalize_tls_mode(s).as_str()))
                 .map(|s| {
                     format!(
                         "'{name}' must be one of {}, got '{s}'",

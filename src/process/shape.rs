@@ -11,8 +11,8 @@
 //! bails out and the DOM path in [`super::flatten`] takes over, so output can
 //! never silently drift.
 //!
-//! The plans hold plain `Box<str>`, which is what
-//! lets the whole data path run without the GIL.
+//! The plans hold plain owned `Box<str>`s, so one can be cached and replayed
+//! from any thread.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;

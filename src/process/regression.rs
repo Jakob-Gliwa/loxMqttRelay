@@ -19,10 +19,9 @@
 //! independent implementations of the same two answers.
 //!
 //! The corpus - anonymized real device payloads, handcrafted oddities and
-//! deterministic synthetics - is frozen into `corpus/`. It was generated once
-//! from a seeded generator and checked in rather than rebuilt here: it was
-//! always fully determined by its seed, so freezing it costs nothing and saves
-//! reimplementing a JSON encoder byte for byte.
+//! deterministic synthetics - is fixed data in `corpus/`. It was produced once
+//! from a seeded generator and checked in; nothing in the repository regenerates
+//! it, so a run always sees exactly the same documents.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
@@ -262,7 +261,7 @@ async fn the_two_routes_agree_across_changing_schemas() {
     let mut planned = 0u64;
     for (i, message) in FUZZ.iter().enumerate() {
         let topic = format!("dev/fuzz{}", i % 20);
-        let before = pair.plan.shape_stats().1;
+        let before = pair.plan.shape_metrics().learns;
         for repeat in 0..2 {
             let out = pair
                 .agree(
@@ -273,7 +272,7 @@ async fn the_two_routes_agree_across_changing_schemas() {
                 .await;
             compared += out.len();
         }
-        let built = pair.plan.shape_stats().1 - before;
+        let built = pair.plan.shape_metrics().learns - before;
         assert!(
             built <= 1,
             "iteration {i} rebuilt its plan for the identical repeat on {topic}"
@@ -292,18 +291,26 @@ async fn real_payloads_take_the_plan_route() {
     let pair = Pair::new(true, true);
     pair.apply(&PLAIN, Vec::new());
 
-    let (cached_before, built_before) = pair.plan.shape_stats();
+    let before = pair.plan.shape_metrics();
     for _ in 0..5 {
         for name in ["real_heating", "real_solar", "real_sensor"] {
             pair.run(&format!("dev/stats_{name}"), payload(name)).await;
         }
     }
-    let (cached, built) = pair.plan.shape_stats();
+    let after = pair.plan.shape_metrics();
 
     // Three plans for fifteen messages: the other twelve replayed a cached one,
     // and none of them fell back, or the payload would have left no plan behind.
-    assert_eq!(built - built_before, 3, "each topic should be planned once");
-    assert_eq!(cached - cached_before, 3, "every topic should hold a plan");
+    assert_eq!(
+        after.learns - before.learns,
+        3,
+        "each topic should be planned once"
+    );
+    assert_eq!(
+        after.plans - before.plans,
+        3,
+        "every topic should hold a plan"
+    );
 }
 
 #[tokio::test]
@@ -328,12 +335,15 @@ async fn unplannable_payloads_fall_back_to_the_dom_route() {
     pair.apply(&PLAIN, Vec::new());
 
     for (name, reason) in cases {
-        let before = pair.plan.shape_stats();
+        let before = pair.plan.shape_metrics();
         pair.agree(&format!("dev/fb_{name}"), payload(name), name)
             .await;
-        let after = pair.plan.shape_stats();
-        assert_eq!(after.1, before.1, "{name}: {reason}");
-        assert_eq!(after.0, before.0, "{name} must not leave a plan behind");
+        let after = pair.plan.shape_metrics();
+        assert_eq!(after.learns, before.learns, "{name}: {reason}");
+        assert_eq!(
+            after.plans, before.plans,
+            "{name} must not leave a plan behind"
+        );
     }
 }
 
@@ -726,7 +736,7 @@ async fn value_changes_do_not_need_a_relearn() {
     let topic = "dev/values";
 
     pair.run(topic, r#"{"t":20.5,"s":"on"}"#).await;
-    let before = pair.plan.shape_stats().1;
+    let before = pair.plan.shape_metrics().learns;
     let out = pair
         .agree(topic, r#"{"t":-3.25,"s":"OFF"}"#, "value change")
         .await;
@@ -739,7 +749,7 @@ async fn value_changes_do_not_need_a_relearn() {
         ]
     );
     assert_eq!(
-        pair.plan.shape_stats().1,
+        pair.plan.shape_metrics().learns,
         before,
         "different values in the same layout must replay the cached plan"
     );

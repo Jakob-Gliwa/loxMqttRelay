@@ -96,7 +96,7 @@ pub(crate) fn number_value(text: &str) -> Option<Cow<'_, str>> {
     ))
 }
 
-/// `topic.replace('/', "_").replace('%', "_")` in one pass and one allocation.
+/// Replaces every `/` and `%` in the topic with `_`, in one pass and one allocation.
 ///
 /// Both separators and their replacement are ASCII, so the result is exactly as
 /// long as the input and the segments between them can be copied wholesale. The
