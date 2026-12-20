@@ -53,7 +53,10 @@ base64 = "0.23.1"
 mqtt-glide = { version = "0.6.0", default-features = false, features = ["tls-rustls-ring"] }
 # The Miniserver websocket. Same rustls/ring provider as mqtt-glide above, so
 # the graph keeps exactly one of each; `cargo tree -d` is what checks that.
-loxwebsocket = "0.3.2"
+# `config` is the whitelist sync's download: `LoxClient::config_xml` lists
+# /prog, fetches the newest deployment with the session token and unpacks the
+# LoxCC container (LZ4 + CRC32, sometimes inside a zip).
+loxwebsocket = { version = "0.4.0", features = ["config"] }
 arc-swap = "1.9.5"
 # The topic and payload types glide's publish builder takes. Named here so a
 # publish can hand its buffers over instead of being copied into them; the
@@ -69,30 +72,12 @@ toml = { version = "1.2.3", features = ["preserve_order"] }
 # banner. Both need a syscall std does not expose; rustix is the way to make them
 # without putting the crate's first `unsafe` block in a diagnostic message.
 rustix = { version = "1.1.6", features = ["process", "system"] }
-# The Miniserver's configuration download (src/whitelist). A LoxCC container is
-# LZ4 - block mode in practice, frame mode allowed for - wrapped in a CRC32, and
-# sometimes inside a zip. lz4_flex does both modes in pure Rust and, unlike the C
-# `lz4` crate, is compiled with the same `-C target-cpu` the rest of the binary
-# gets. miniz_oxide is raw inflate for the zip case; the `zip` crate would pull
-# aes, bzip2, zstd, lzma and zopfli in by default for one fixed entry we can read
-# out of the central directory ourselves.
-lz4_flex = "0.14.2"
-crc32fast = "1.5.6"
-miniz_oxide = "0.9.1"
 # The configuration XML. Only one fixed query is ever run against it, so this is
 # a streaming scan rather than a DOM - both faster on a 2.5 MB document and more
 # tolerant of malformed input, since it can stop and keep what it already has.
 # That tolerance is a requirement: these files turn up with duplicate attributes
 # and unclosed elements, and refusing one outright means no whitelist at all.
 quick-xml = "0.42.0"
-# The filesystem API (/dev/fslist, /dev/fsget). Named rather than added: all
-# three already resolve through loxwebsocket -> fastwebsockets, so the graph is
-# unchanged. reqwest would have brought hyper-rustls alongside the tokio-rustls
-# already here, and the one-crypto-provider pin above is worth more than the
-# convenience - these two requests are plaintext HTTP and need no TLS at all.
-hyper = { version = "1.13.1", features = ["client", "http1"] }
-hyper-util = { version = "0.1.22", features = ["tokio"] }
-http-body-util = "0.1.5"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 # The relay's allocator. The image links musl statically, and musl's own malloc
 # serialises every allocation behind one lock: on the data hot path, measured

@@ -52,7 +52,8 @@ jobs:
 
       # Against the advisory database as it is today, not as it was when the
       # lockfile last changed - so an advisory published against an unchanged
-      # tree fails the next run. Accepted advisories live in .cargo/audit.toml.
+      # tree fails the next run. An advisory that has to be accepted goes in
+      # .cargo/audit.toml, with its reason; there is none at present.
       - name: Audit dependencies
         run: cargo audit
 

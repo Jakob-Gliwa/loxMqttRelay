@@ -25,6 +25,7 @@ use crate::config::AppConfig;
 use crate::egress::{Egress, EgressError};
 use crate::error::RelayError;
 use crate::util::{lock_recover, loggable};
+use crate::whitelist::SyncError;
 
 /// How many controls may be in flight towards the writer.
 ///
@@ -33,6 +34,13 @@ use crate::util::{lock_recover, loggable};
 /// boiler status message carries over fifty - so at the default a single
 /// message would sit waiting on the channel for the writer to catch up.
 const COMMAND_CHANNEL_DEPTH: usize = 1024;
+
+/// How the relay names itself in the Miniserver's token list.
+///
+/// It also feeds the client UUID loxwebsocket derives, so two relays on one
+/// Miniserver user keep tokens of their own - and the default, the crate's own
+/// name, would say nothing to whoever reads that list.
+const CLIENT_INFO: &str = "loxmqttrelay";
 
 /// How many lost values to remember for diagnostics.
 const UNDELIVERED_RING: usize = 32;
@@ -128,6 +136,17 @@ impl MsShared {
                 Err(error)
             }
         }
+    }
+
+    /// The Miniserver's configuration XML, fetched over this session.
+    ///
+    /// Authenticated with the session's token rather than the password, and
+    /// over the same TLS settings and certificate pin as the websocket.
+    pub(crate) async fn config_xml(&self) -> Result<Vec<u8>, SyncError> {
+        let Some(client) = self.client.load_full() else {
+            return Err(SyncError::NotConnected);
+        };
+        Ok(client.config_xml().await?)
     }
 
     /// Wind the session down, killing its token on the way out.
@@ -226,7 +245,13 @@ async fn lifecycle_worker(
                 "Miniserver websocket closed (code {close_code:?}); writes are dropped until it \
                  is back"
             ),
-            ClientEvent::Closed => warn!("Miniserver websocket gave up reconnecting"),
+            // Since loxwebsocket 0.4 this also ends a session the Miniserver
+            // will not take back on its own: a disabled user, a required
+            // password change or MFA. The crate logs which one.
+            ClientEvent::Closed => warn!(
+                "Miniserver websocket gave up reconnecting; writes are dropped until the relay \
+                 is restarted"
+            ),
         }
         if !warrants_resync(&event) {
             continue;
@@ -298,6 +323,7 @@ impl MiniserverClient {
             // Miniserver.
             receive_updates: false,
             command_channel_depth: COMMAND_CHANNEL_DEPTH,
+            client_info: CLIENT_INFO.to_owned(),
             ..ConnectConfig::new(self.url.clone(), self.user.clone(), self.password.clone())
         }
     }

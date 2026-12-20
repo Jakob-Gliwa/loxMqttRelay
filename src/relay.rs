@@ -23,7 +23,7 @@ use crate::mqtt::MqttClient;
 use crate::process::{Core, CoreConfig, MqttTopics};
 use crate::signals::{Signals, StopReason};
 use crate::udp::UdpServer;
-use crate::whitelist::{self, Endpoint};
+use crate::whitelist;
 
 /// What the caller should do once the relay has stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,21 +231,14 @@ impl Relay {
             return;
         }
 
-        let endpoint = Endpoint::new(
-            &snapshot.miniserver.miniserver_ip,
-            u16::try_from(snapshot.miniserver.miniserver_port).unwrap_or(80),
-        );
-        let fetched = match endpoint {
-            Ok(endpoint) => {
-                whitelist::sync_whitelist(
-                    &endpoint,
-                    &snapshot.miniserver.miniserver_user,
-                    &snapshot.miniserver.miniserver_pass,
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        };
+        // Over the websocket session, which `start` opens before the first
+        // sync and whose reconnect is what asks for the later ones.
+        let fetched = self
+            .miniserver
+            .shared()
+            .config_xml()
+            .await
+            .and_then(|config_xml| whitelist::inputs_from(&config_xml));
         self.apply_whitelist(fetched);
     }
 
@@ -508,7 +501,7 @@ mod tests {
     fn a_failed_sync_keeps_the_configured_whitelist() {
         let (relay, dir) = relay_with(synced());
 
-        relay.apply_whitelist(Err(whitelist::SyncError::NoHost));
+        relay.apply_whitelist(Err(whitelist::SyncError::NotConnected));
 
         let expected: BTreeSet<String> =
             ["initial_topic1".to_owned(), "initial_topic2".to_owned()].into();
@@ -532,7 +525,7 @@ mod tests {
         relay.apply_whitelist(Ok(Vec::new()));
         assert!(!file.exists(), "an empty sync wrote the file");
 
-        relay.apply_whitelist(Err(whitelist::SyncError::NoHost));
+        relay.apply_whitelist(Err(whitelist::SyncError::NotConnected));
         assert!(!file.exists(), "a failed sync wrote the file");
 
         // A successful one does, which is what makes the above meaningful.

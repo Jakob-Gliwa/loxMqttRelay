@@ -580,9 +580,17 @@ message are dropped and logged, naming how many were lost and which topic they
 came from. Reconnecting is the client's own business and does not cost a
 handshake per message. See [Delivery Guarantees](#delivery-guarantees).
 
-The one thing the relay still fetches over plain HTTP is the Miniserver's own
-configuration file, for the [whitelist sync](#automatic-configuration-sync) -
-those endpoints are not served over the websocket.
+The Miniserver's own configuration file, for the
+[whitelist sync](#automatic-configuration-sync), comes over HTTP because those
+endpoints are not served over the websocket. The request rides on the websocket
+session all the same: it uses the session's TLS settings and certificate pin,
+and is authenticated with a one-time hash of the session token, so the password
+never crosses the network and nothing read off the wire can be replayed.
+
+The relay appears in the Miniserver's token list as `loxmqttrelay`. A relay
+built on loxwebsocket 0.4 or later derives its client UUID per installation
+instead of sharing one hard-coded UUID with every other installation, so its
+first start after that upgrade acquires a new token.
 
 #### UDP Communication
 ```toml
