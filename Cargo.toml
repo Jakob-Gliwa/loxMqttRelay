@@ -1,6 +1,6 @@
 [package]
 name = "loxmqttrelay"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 # The toolchain CI and the image build with; mqtt-glide 0.6 alone needs 1.88.
 rust-version = "1.100"
