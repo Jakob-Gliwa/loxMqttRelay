@@ -776,11 +776,12 @@ add a case.
 
 ### Real Miniserver output
 
-Two tests read an actual Miniserver configuration off the machine they run on
-and skip when it is not there - `config/sps0.LoxCC` is gitignored, because it
-names somebody's rooms and devices. Drop any `sps_*.zip` or `*.LoxCC` into
-`fixtures/` and they are picked up too; an older firmware's zip is the only way
-to get a real archive in front of the zip reader.
+One test reads an actual Miniserver configuration off the machine it runs on
+and skips when it is not there - `config/sps0.LoxCC` is gitignored, because it
+names somebody's rooms and devices. It unpacks the file with loxwebsocket's
+`config::unpack_config`, the same function the sync uses, and checks the input
+names come out of it. The container formats themselves are tested in
+loxwebsocket.
 
 ## Releasing
 

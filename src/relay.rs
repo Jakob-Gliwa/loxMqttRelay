@@ -245,7 +245,7 @@ impl Relay {
     /// What to do with whatever the sync came back with.
     ///
     /// Separate from the fetch so the three outcomes can be exercised without a
-    /// Miniserver, a stub server or a network at all - which is what
+    /// Miniserver or a network at all - which is what
     /// `tests::a_*_sync_*` do. The split is honest either way: getting the list
     /// and deciding what it means are different jobs.
     fn apply_whitelist(&self, fetched: Result<Vec<String>, whitelist::SyncError>) {
@@ -428,7 +428,7 @@ mod tests {
     // -- the whitelist sync -------------------------------------------------
     //
     // All three outcomes, driven through `apply_whitelist` so none of them
-    // needs a Miniserver, a stub server or a network.
+    // needs a Miniserver or a network.
 
     fn relay_with(config: AppConfig) -> (Arc<Relay>, PathBuf) {
         let dir = scratch("relay");
@@ -534,13 +534,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The download needs the websocket session's token, so a sync that runs
+    /// while there is none - a startup event arriving during a reconnect -
+    /// gives up at once and keeps the whitelist. The reconnect resyncs anyway.
+    #[tokio::test]
+    async fn a_sync_without_a_websocket_session_keeps_the_whitelist() {
+        let (relay, dir) = relay_with(synced());
+
+        relay.handle_miniserver_sync().await;
+
+        let expected: BTreeSet<String> =
+            ["initial_topic1".to_owned(), "initial_topic2".to_owned()].into();
+        assert_eq!(relay.config.snapshot().topics.topic_whitelist, expected);
+        assert!(
+            !dir.join("config.toml").exists(),
+            "a failed sync wrote the file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// With sync off nothing is fetched and nothing changes.
     #[tokio::test]
     async fn sync_switched_off_leaves_the_whitelist_alone() {
         let mut config = synced();
         config.miniserver.sync_with_miniserver = false;
-        // An address that would fail immediately if it were ever dialled.
-        config.miniserver.miniserver_ip = String::new();
         let (relay, dir) = relay_with(config);
 
         relay.handle_miniserver_sync().await;

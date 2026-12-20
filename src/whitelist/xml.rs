@@ -310,9 +310,11 @@ mod tests {
 
     /// Not-XML is an error, not an empty whitelist.
     ///
-    /// A scanner would otherwise report "no inputs" for the JSON error body the
-    /// Miniserver answers some requests with, and an empty whitelist is
-    /// fail-closed: it stops every forward.
+    /// A scanner would otherwise report "no inputs" for whatever else it is
+    /// handed, and an empty whitelist is fail-closed: it stops every forward.
+    /// (The Miniserver's JSON error body never gets this far any more -
+    /// loxwebsocket reports it as an HTTP status - but the scan should not
+    /// depend on that.)
     #[test]
     fn a_payload_that_is_not_xml_is_an_error() {
         assert!(extract_inputs(b"Invalid XML").is_err());

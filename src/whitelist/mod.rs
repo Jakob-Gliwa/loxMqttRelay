@@ -85,13 +85,19 @@ mod tests {
             SyncError::NotConnected.to_string(),
             "the Miniserver websocket is not connected"
         );
-        // The crate's own wording comes through, behind what was being done.
+        // The crate's own wording comes through, behind what was being done;
+        // only the relay's half is pinned here.
         let fetch = SyncError::from(loxwebsocket::Error::Protocol(
             "No configuration files found".to_owned(),
         ));
-        assert_eq!(
-            fetch.to_string(),
-            "the configuration could not be loaded: protocol error: No configuration files found"
+        let message = fetch.to_string();
+        assert!(
+            message.starts_with("the configuration could not be loaded: "),
+            "{message}"
+        );
+        assert!(
+            message.contains("No configuration files found"),
+            "{message}"
         );
     }
 
