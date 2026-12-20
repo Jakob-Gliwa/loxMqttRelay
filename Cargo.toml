@@ -56,7 +56,7 @@ mqtt-glide = { version = "0.6.0", default-features = false, features = ["tls-rus
 # `config` is the whitelist sync's download: `LoxClient::config_xml` lists
 # /prog, fetches the newest deployment with the session token and unpacks the
 # LoxCC container (LZ4 + CRC32, sometimes inside a zip).
-loxwebsocket = { version = "0.6.0", features = ["config"] }
+loxwebsocket = { version = "0.6.1", features = ["config"] }
 arc-swap = "1.9.5"
 # The topic and payload types glide's publish builder takes. Named here so a
 # publish can hand its buffers over instead of being copied into them; the
