@@ -521,7 +521,19 @@ subscriptions = [
     fs::write(&file, written).expect("written");
     let store = ConfigStore::load(&file).expect("loads");
 
+    // A learned value touches its own line and nothing else.
     assert!(store.remember_miniserver_serial("504F94A00001"));
+    let learned = fs::read_to_string(&file).expect("saved");
+    assert_eq!(
+        learned,
+        written.replace(
+            "miniserver_serial = \"\"  # learned on first connect",
+            "miniserver_serial = \"504F94A00001\"  # learned on first connect"
+        )
+    );
+
+    // A full save, as after config/set, fills in what the file lacks.
+    store.save();
     let saved = fs::read_to_string(&file).expect("saved");
 
     for kept in [
@@ -586,6 +598,41 @@ fn a_save_replaces_the_file_and_keeps_its_mode() {
         .filter(|name| name != "config.toml")
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// What the relay learns is written into the file as it is now: a value the
+/// operator changed by hand since the start stays, and a symlinked file is
+/// replaced at its target.
+#[cfg(unix)]
+#[test]
+fn a_learned_value_leaves_hand_edits_and_links_alone() {
+    let dir = tempdir("learned-leaves-edits");
+    let real = dir.join("real.toml");
+    let link = dir.join("config.toml");
+    let store = ConfigStore::new(&real, AppConfig::default());
+    store.save();
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let store = ConfigStore::load(&link).expect("loads");
+
+    let edited = fs::read_to_string(&real)
+        .expect("read")
+        .replace("ack_timeout = 5", "ack_timeout = 9");
+    fs::write(&real, edited).expect("hand edit");
+
+    assert!(store.remember_miniserver_serial("504F94A00001"));
+    let saved = fs::read_to_string(&real).expect("read");
+    assert!(saved.contains("ack_timeout = 9"), "{saved}");
+    assert!(
+        saved.contains("miniserver_serial = \"504F94A00001\""),
+        "{saved}"
+    );
+    assert!(
+        fs::symlink_metadata(&link)
+            .expect("stat")
+            .file_type()
+            .is_symlink()
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

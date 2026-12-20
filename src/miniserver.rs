@@ -275,6 +275,23 @@ async fn lifecycle_worker(
     debug!("Miniserver lifecycle worker stopped");
 }
 
+/// The host part of `miniserver_ip`, ready to go into a URL.
+///
+/// The field may carry a port of its own, which is dropped: `miniserver_port`
+/// (or `auto`) decides it. An IPv6 address is bracketed, with or without the
+/// brackets in the file, rather than cut at its first colon.
+fn host_of(configured: &str) -> String {
+    let text = configured.trim();
+    if let Some(rest) = text.strip_prefix('[') {
+        let address = rest.split(']').next().unwrap_or(rest);
+        return format!("[{address}]");
+    }
+    if text.parse::<std::net::Ipv6Addr>().is_ok() {
+        return format!("[{text}]");
+    }
+    text.split(':').next().unwrap_or(text).to_owned()
+}
+
 /// Where the websocket goes, and how what answers there is checked.
 #[derive(Debug, PartialEq, Eq)]
 struct Endpoint {
@@ -499,7 +516,18 @@ pub(crate) async fn connect_with(
         .await
         .map_err(|e| {
             let mut detail = explain_connect_error(&e);
-            if miniserver.endpoint.auto && !matches!(e, LoxError::Tls(_)) {
+            // `auto` only ever dials TLS on 443, so finding nothing there -
+            // a Generation 1 Miniserver, a forwarded port - is the usual
+            // cause of these. A refused login or a certificate is not.
+            let unreachable = matches!(
+                e,
+                LoxError::Io(_)
+                    | LoxError::Http(_)
+                    | LoxError::WebSocket(_)
+                    | LoxError::Timeout(_)
+                    | LoxError::Closed(_)
+            );
+            if miniserver.endpoint.auto && unreachable {
                 detail.push_str(
                     " (under 'miniserver_tls = \"auto\"' the relay connects over TLS on 443 \
                      only; a Generation 1 Miniserver needs 'miniserver_tls = \"off\"', a \
@@ -536,11 +564,7 @@ impl MiniserverClient {
         let miniserver = &config.miniserver;
         // The configured address may carry a port of its own; the port field is
         // what decides the scheme, so only the host part is used here.
-        let ip = miniserver
-            .miniserver_ip
-            .split(':')
-            .next()
-            .unwrap_or(&miniserver.miniserver_ip);
+        let ip = &host_of(&miniserver.miniserver_ip);
 
         let endpoint = endpoint(ip, miniserver)?;
         if let Some(port) = endpoint.ignored_port {
@@ -686,6 +710,18 @@ mod tests {
 
         let off = endpoint("10.0.0.1", &miniserver(80, "off")).unwrap();
         assert!(off.plaintext && !off.auto);
+    }
+
+    /// A port in the address is dropped, and an IPv6 address is bracketed
+    /// rather than cut at its first colon.
+    #[test]
+    fn the_host_is_taken_from_the_address() {
+        assert_eq!(host_of("192.168.0.88"), "192.168.0.88");
+        assert_eq!(host_of("192.168.0.88:8080"), "192.168.0.88");
+        assert_eq!(host_of("ms.local"), "ms.local");
+        assert_eq!(host_of("fd00::88"), "[fd00::88]");
+        assert_eq!(host_of("[fd00::88]"), "[fd00::88]");
+        assert_eq!(host_of("[fd00::88]:443"), "[fd00::88]");
     }
 
     /// Settings that contradict each other are refused at startup, each with

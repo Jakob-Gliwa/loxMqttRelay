@@ -568,7 +568,7 @@ impl ConfigStore {
             }
             config.miniserver.miniserver_serial = Some(serial.to_owned());
         }
-        self.save();
+        self.save_fields(&["miniserver_serial"]);
         true
     }
 
@@ -590,7 +590,7 @@ impl ConfigStore {
             }
             miniserver.miniserver_cert_sha256 = Some(key.to_owned());
         }
-        self.save();
+        self.save_fields(&["miniserver_cert_sha256"]);
         true
     }
 
@@ -607,6 +607,52 @@ impl ConfigStore {
             .ok()
             .and_then(|current| edit_toml(&current, &document))
             .unwrap_or_else(|| render_toml(&document));
+        self.write_text(&text);
+    }
+
+    /// Write only `names` into the file as it is now, leaving every other value
+    /// alone - including any the operator edited by hand since the start.
+    ///
+    /// For what the relay learns on its own: it has no business restoring the
+    /// rest of the file to what was loaded. A missing file is written whole; a
+    /// file that no longer parses is left as it is, since editing it would
+    /// mean guessing.
+    fn save_fields(&self, names: &[&str]) {
+        let document: Vec<_> = self
+            .read()
+            .to_document()
+            .into_iter()
+            .map(|(section, entries)| {
+                let entries = entries
+                    .into_iter()
+                    .filter(|(name, _)| names.contains(name))
+                    .collect();
+                (section, entries)
+            })
+            .collect();
+        let current = match fs::read_to_string(&self.path) {
+            Ok(current) => current,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return self.save(),
+            Err(e) => {
+                error!(
+                    "Error saving config: {} cannot be read: {e}",
+                    self.path.display()
+                );
+                return;
+            }
+        };
+        match edit_toml(&current, &document) {
+            Some(text) => self.write_text(&text),
+            None => error!(
+                "Not saving {}: {} no longer parses as a configuration; fix it and the \
+                 value is written on the next start",
+                names.join(", "),
+                self.path.display()
+            ),
+        }
+    }
+
+    fn write_text(&self, text: &str) {
         match write_replacing(&self.path, text.as_bytes()) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -708,6 +754,8 @@ fn write_replacing(target: &Path, contents: &[u8]) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return fs::write(target, contents),
         Err(e) => return Err(e),
     };
+    // A symlinked file is replaced at its target, so the link stays a link.
+    let target = &fs::canonicalize(target)?;
     // Opened for writing, not truncated: only the permission is asked.
     drop(fs::OpenOptions::new().write(true).open(target)?);
 
@@ -755,6 +803,9 @@ fn edit_toml(
 ) -> Option<String> {
     let mut file: toml_edit::DocumentMut = current.parse().ok()?;
     for (section, entries) in document {
+        if entries.is_empty() {
+            continue;
+        }
         let root = file.as_table_mut();
         if root.get(section.as_str()).is_none() {
             root.insert(
