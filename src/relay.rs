@@ -68,7 +68,6 @@ impl Relay {
                 // Sync on => the Miniserver's virtual inputs are the allow-list.
                 // An empty set must then block, not open the floodgates.
                 whitelist_required: snapshot.miniserver.sync_with_miniserver,
-                cache_size: usize::try_from(snapshot.general.cache_size).unwrap_or(usize::MAX),
                 expand_json: snapshot.processing.expand_json,
                 convert_booleans: snapshot.processing.convert_booleans,
             },

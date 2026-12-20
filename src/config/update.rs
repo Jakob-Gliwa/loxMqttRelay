@@ -191,6 +191,12 @@ impl ConfigStore {
 fn reject_unusable(updates: &[(String, CfgValue)]) -> Result<(), ConfigError> {
     let mut problems: Vec<String> = Vec::new();
     for (name, value) in updates {
+        // Ignored rather than refused, so a sender written for an older release
+        // keeps working; `apply` skips it like any name without a field.
+        if let Some(why) = super::schema::retired(name) {
+            log::warn!("'{name}' no longer exists and is ignored: {why}");
+            continue;
+        }
         let Some(spec) = field(name) else {
             problems.push(format!("Unknown configuration field: {name}"));
             continue;

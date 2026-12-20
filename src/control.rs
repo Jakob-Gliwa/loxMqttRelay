@@ -311,11 +311,8 @@ mod tests {
             br#"{"udp_allowed_sources": ["203.0.113.9"]}"#.as_slice(),
             br#"{"no_such_field": 1}"#.as_slice(),
             br#"{"udp_in_port": 0}"#.as_slice(),
-            br#"{"cache_size": "not a number"}"#.as_slice(),
-            // Settable remotely, so bounded: this value used to be accepted,
-            // written out, and crash every start after the restart.
-            br#"{"cache_size": 9223372036854775807}"#.as_slice(),
-            br#"{"cache_size": 1000001}"#.as_slice(),
+            br#"{"ack_timeout": "not a number"}"#.as_slice(),
+            br#"{"ack_timeout": 9223372036854775807}"#.as_slice(),
         ] {
             let harness = Harness::new(AppConfig::default());
             harness.dispatch(ControlTopic::ConfigSet, payload);
@@ -356,11 +353,25 @@ mod tests {
 
     // -- config/update and config/restart -----------------------------------
 
+    /// A field this release dropped is skipped with a warning, so a sender
+    /// written for an older release keeps working; the rest of the batch
+    /// applies.
+    #[test]
+    fn a_retired_field_is_ignored_and_the_rest_applies() {
+        let harness = Harness::new(AppConfig::default());
+        harness.dispatch(
+            ControlTopic::ConfigSet,
+            br#"{"cache_size": 100000, "ack_timeout": 9}"#,
+        );
+        assert_eq!(harness.config.snapshot().broker.ack_timeout, 9);
+        assert!(harness.restart_requested());
+    }
+
     /// Both only restart. Neither carries a payload, and neither may mutate.
     #[test]
     fn a_reload_restarts_without_touching_the_configuration() {
         let harness = Harness::new(AppConfig::default());
-        harness.dispatch(ControlTopic::ConfigReload, br#"{"cache_size": 5}"#);
+        harness.dispatch(ControlTopic::ConfigReload, br#"{"ack_timeout": 9}"#);
         assert_eq!(harness.config.snapshot(), AppConfig::default());
         assert!(harness.restart_requested());
     }

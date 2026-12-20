@@ -1867,7 +1867,7 @@ mod tests {
     fn a_datagram_aimed_at_a_control_topic_is_refused_after_parsing() {
         let reserved = reserved_topics("myrelay/");
         for datagram in [
-            r#"publish myrelay/config/set {"cache_size": 5}"#,
+            r#"publish myrelay/config/set {"ack_timeout": 9}"#,
             "retain myrelay/config/restart now",
             "myrelay/config/update x",
         ] {

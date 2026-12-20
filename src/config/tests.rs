@@ -106,7 +106,7 @@ fn expected_problems(text: &str) -> Vec<String> {
 /// is what catches a field added to one and not the other.
 #[test]
 fn the_field_table_matches_the_model() {
-    assert_eq!(FIELDS.len(), 31, "31 fields across six sections");
+    assert_eq!(FIELDS.len(), 30, "30 fields across six sections");
 
     // Every section is represented, and the table is grouped by section in the
     // order the file is written.
@@ -582,14 +582,14 @@ fn a_refused_batch_leaves_the_file_alone() {
     let error = store
         .update_fields(
             &[
-                ("cache_size".to_owned(), CfgValue::Int(7)),
+                ("ack_timeout".to_owned(), CfgValue::Int(7)),
                 ("udp_in_port".to_owned(), CfgValue::Int(0)),
             ],
             ListMode::Set,
         )
         .expect_err("refused");
     assert!(error.to_string().contains("must be between 1 and 65535"));
-    assert_eq!(store.snapshot().general.cache_size, 100_000);
+    assert_eq!(store.snapshot().broker.ack_timeout, 5);
     assert_eq!(fs::read_to_string(&file).expect("written"), before);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -688,7 +688,7 @@ fn a_config_that_cannot_be_written_keeps_its_permissions() {
 
     store
         .update_fields(
-            &[("cache_size".to_owned(), CfgValue::Int(4242))],
+            &[("ack_timeout".to_owned(), CfgValue::Int(42))],
             ListMode::Set,
         )
         .expect("the update itself is usable");
@@ -705,7 +705,7 @@ fn a_config_that_cannot_be_written_keeps_its_permissions() {
     );
     // The relay keeps running with the value it was given; only the file is
     // stale, which is what the second error message says.
-    assert_eq!(store.snapshot().general.cache_size, 4242);
+    assert_eq!(store.snapshot().broker.ack_timeout, 42);
 
     let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o644));
     let _ = fs::remove_dir_all(&dir);

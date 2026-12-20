@@ -605,7 +605,10 @@ async fn the_boolean_mapping_is_pinned() {
     pair.apply(&PLAIN, Vec::new());
     let out = pair.agree("dev/booleans", &message, "booleans").await;
 
-    let expected: Vec<String> = raw.iter().map(|v| pair.plan.convert_boolean(v)).collect();
+    let expected: Vec<String> = raw
+        .iter()
+        .map(|v| flatten::convert_bool_value(v).into_owned())
+        .collect();
     assert_eq!(
         out.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(),
         expected
@@ -658,11 +661,11 @@ async fn normalization_is_pinned() {
             "the payload must produce targets to compare"
         );
 
-        // Every input name the flattener produced has to be the one the cached
-        // normalizer gives for the target that produced it.
+        // Every input name the flattener produced has to be the normalized
+        // form of the target that produced it.
         let expected: BTreeSet<String> = keys
             .iter()
-            .map(|key| pair.plan.normalize_topic(&format!("{topic}/{key}")))
+            .map(|key| flatten::normalize_topic_str(&format!("{topic}/{key}")))
             .collect();
         let produced: BTreeSet<String> = out.iter().map(|(input, _)| input.clone()).collect();
         assert_eq!(produced, expected);

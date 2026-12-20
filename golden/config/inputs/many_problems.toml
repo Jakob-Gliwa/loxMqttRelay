@@ -1,6 +1,5 @@
 [general]
 log_level = "NOPE"
-cache_size = -1
 
 [broker]
 port = 0

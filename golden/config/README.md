@@ -1,6 +1,6 @@
 # The configuration file, specified by example
 
-This directory is the specification for `src/config`: 47 documents and 50
+This directory is the specification for `src/config`: 46 documents and 50
 control-topic updates, each paired with exactly what the relay does with it.
 `src/config/tests.rs` asserts all of it.
 
@@ -16,7 +16,7 @@ For each document in `inputs/`:
 | file | what it pins |
 |---|---|
 | `<name>.problems` | every reason the document is unusable, one per line, **in file order**. An empty file - or no file - means the document is fine. |
-| `<name>.warnings` | what was ignored but is worth saying out loud. Only unknown sections and fields produce these, so most documents have no such file. |
+| `<name>.warnings` | what was ignored but is worth saying out loud. Only unknown sections and fields, and fields an earlier release had, produce these, so most documents have no such file. |
 | `<name>.saved.toml` | what a save writes into a directory with no file yet - the fresh-file render (`render_toml`) - byte for byte. Only for usable documents. |
 | `<name>.safe.json` | the exact payload published to `{base_topic}config/response`, byte for byte. Only for usable documents. |
 

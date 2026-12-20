@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use base64::{Engine, engine::general_purpose};
 use log::{debug, error, info, warn};
-use lru::LruCache;
 use regex::{Regex, RegexSet};
 
 use crate::egress::Egress;
@@ -208,7 +207,6 @@ pub(crate) struct CoreConfig {
     /// on the Miniserver's virtual inputs as the only allowed targets, so an
     /// empty list must not fall open to "forward everything".
     pub(crate) whitelist_required: bool,
-    pub(crate) cache_size: usize,
     pub(crate) expand_json: bool,
     pub(crate) convert_booleans: bool,
 }
@@ -256,18 +254,6 @@ pub(crate) struct Core<E: Egress> {
     topic_whitelist: ArcSwap<HashSet<String>>,
     // Immutable for the life of the process: a config change re-execs.
     whitelist_required: bool,
-    /// Sized from `general.cache_size`, and read only by the reference helpers
-    /// below - see the note there.
-    #[allow(
-        dead_code,
-        reason = "read by the reference helpers, not by the message path"
-    )]
-    convert_bool_cache: Mutex<LruCache<String, String>>,
-    #[allow(
-        dead_code,
-        reason = "read by the reference helpers, not by the message path"
-    )]
-    normalize_topic_cache: Mutex<LruCache<String, String>>,
     // Learned JSON layout per topic. Plans bake in the filter verdicts, so every
     // mutation of a filter or the whitelist has to drop them.
     shape_cache: Mutex<ShapeStore>,
@@ -288,9 +274,6 @@ impl<E: Egress> Core<E> {
         // else installs it later, and a topic that leaks once is already on a
         // miniserver input.
         let do_not_forward = compile_filters("do_not_forward", &config.do_not_forward)?;
-
-        let cache_size = std::num::NonZeroUsize::new(config.cache_size)
-            .unwrap_or_else(|| std::num::NonZeroUsize::new(64).expect("non-zero fallback"));
 
         info!(
             "Processing configuration: expand_json={}, convert_booleans={}, do_not_forward={} \
@@ -314,11 +297,6 @@ impl<E: Egress> Core<E> {
             do_not_forward: ArcSwapOption::from(do_not_forward.map(Arc::new)),
             topic_whitelist: ArcSwap::from_pointee(config.topic_whitelist),
             whitelist_required: config.whitelist_required,
-            // `sparse`, not `new`: `new` allocates the whole capacity up front,
-            // which made a large `cache_size` a crash at startup. These fill
-            // with the topics actually seen, so they never need it in advance.
-            convert_bool_cache: Mutex::new(LruCache::sparse(cache_size)),
-            normalize_topic_cache: Mutex::new(LruCache::sparse(cache_size)),
             shape_cache: Mutex::new(ShapeStore::new()),
             shape_cache_enabled: AtomicBool::new(true),
             topics: config.topics,
@@ -399,49 +377,6 @@ impl<E: Egress> Core<E> {
         }
     }
 
-    // -- the cached single-topic helpers ------------------------------------
-    //
-    // NOTE: neither flattening route goes through these any more - both use the
-    // uncached functions in `flatten`, which reach the same answers without a
-    // lock. What is left is their role as the second, independent
-    // implementation that the pinning tests diff the shared ones against, plus
-    // `is_in_whitelist`, which is the readable form of a check the message path
-    // does inline against an already-normalized name.
-    //
-    // That leaves `general.cache_size` sizing two caches nothing on the hot path
-    // reads. Removing them would make the setting a no-op and removing the
-    // setting is a config change, so both are left alone here and flagged.
-
-    /// The Miniserver input name for a topic.
-    ///
-    /// The cache pays off here because callers ask about the same handful of
-    /// subscribed topics repeatedly. The flattening routes do not: every leaf
-    /// they normalize is a freshly built `topic/key`, so they use
-    /// [`flatten::normalize_topic_str`] and this stays the reference a
-    /// normalization test pins them against.
-    #[allow(
-        dead_code,
-        reason = "the reference implementation the pinning tests diff against"
-    )]
-    pub(crate) fn normalize_topic(&self, topic: &str) -> String {
-        let mut cache = lock_recover(&self.normalize_topic_cache);
-        if let Some(cached) = cache.get(topic) {
-            return cached.clone();
-        }
-        let normalized = flatten::normalize_topic_str(topic);
-        cache.put(topic.to_string(), normalized.clone());
-        normalized
-    }
-
-    #[allow(
-        dead_code,
-        reason = "the reference implementation the pinning tests diff against"
-    )]
-    pub(crate) fn is_in_whitelist(&self, topic: &str) -> bool {
-        let normalized = self.normalize_topic(topic);
-        self.topic_whitelist.load().contains(&normalized)
-    }
-
     /// Whether a normalized Miniserver input name may leave.
     ///
     /// Empty whitelist + `whitelist_required` (sync on) is fail-closed. Empty
@@ -452,35 +387,6 @@ impl<E: Egress> Core<E> {
             return !self.whitelist_required;
         }
         whitelist.contains(normalized)
-    }
-
-    /// The keyword mapping itself, always applied.
-    ///
-    /// Neither flattening route goes through here any more - both use
-    /// [`flatten::convert_bool_value`], which reaches the same answer without a
-    /// cache. This is the second, independent implementation that the pinning
-    /// test diffs the shared one against over the whole keyword table, which is
-    /// what keeps the mapping pinned once the two routes no longer disagree by
-    /// construction.
-    #[allow(
-        dead_code,
-        reason = "the reference implementation the pinning tests diff against"
-    )]
-    pub(crate) fn convert_boolean(&self, val: &str) -> String {
-        let mut cache = lock_recover(&self.convert_bool_cache);
-        if let Some(cached) = cache.get(val) {
-            return cached.clone();
-        }
-        if val.is_empty() {
-            return val.to_string();
-        }
-        let normalized = val.trim().to_lowercase();
-        let mapped = match flatten::convert_boolean_str(&normalized) {
-            Some(mapped) => mapped.to_string(),
-            None => val.to_string(),
-        };
-        cache.put(val.to_string(), mapped.clone());
-        mapped
     }
 
     // -- the data path ------------------------------------------------------
@@ -796,7 +702,6 @@ pub(crate) mod testing {
             topic_whitelist: HashSet::new(),
             // Tests that need the sync-on fail-closed gate set this themselves.
             whitelist_required: false,
-            cache_size: 512,
             expand_json: true,
             convert_booleans: true,
         }
@@ -872,17 +777,6 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::*;
 
-    /// A cache size far beyond any real topic count must not cost memory up
-    /// front. It used to: the caches allocated their capacity at construction,
-    /// and `cache_size` close to `i64::MAX` panicked with a hash table capacity
-    /// overflow before the relay had started.
-    #[test]
-    fn a_huge_cache_size_does_not_allocate_or_panic_at_startup() {
-        let mut config = config();
-        config.cache_size = usize::MAX / 2;
-        let core = core(config);
-        assert_eq!(core.normalize_topic("a/b"), "a_b");
-    }
     use super::*;
 
     /// A `/` in a value would add path segments to `jdev/sps/io/{name}/{value}`,
@@ -1089,29 +983,6 @@ mod tests {
         assert!(err.0.contains("[unclosed"), "{}", err.0);
     }
 
-    /// The cached helpers are the reference the flattening routes are pinned
-    /// against, so they have to agree with them over the whole keyword table.
-    #[test]
-    fn the_cached_helpers_agree_with_the_shared_ones() {
-        let core = core(config());
-        for value in [
-            "true", "false", "on", "off", "yes", "no", "1", "0", "enabled", "disabled", "enable",
-            "disable", "check", "checked", "select", "selected", "23.5", "Rollo", "", " TRUE ",
-        ] {
-            assert_eq!(
-                core.convert_boolean(value),
-                flatten::convert_bool_value(value),
-                "{value}"
-            );
-        }
-        for topic in ["dev/a%b/c", "plain", "a//b", "%", ""] {
-            assert_eq!(
-                core.normalize_topic(topic),
-                flatten::normalize_topic_str(topic),
-                "{topic}"
-            );
-        }
-    }
     // -- the accessors the relay and the operator read ----------------------
 
     /// The getters hand back exactly what was configured, pattern for pattern.
@@ -1153,16 +1024,6 @@ mod tests {
             ]
             .into()
         );
-    }
-
-    /// The whitelist holds Miniserver input names, not MQTT topics, so the
-    /// question is asked about the normalized name.
-    #[test]
-    fn is_in_whitelist_asks_about_the_normalized_name() {
-        let core = core(config());
-        core.update_topic_whitelist(vec!["a_b_c".to_string()]);
-        assert!(core.is_in_whitelist("a/b/c"));
-        assert!(!core.is_in_whitelist("a/b/d"));
     }
 
     /// `convert_booleans` reports what the core was built with: the flag is

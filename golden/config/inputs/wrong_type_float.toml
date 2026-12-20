@@ -1,7 +1,6 @@
 [general]
 log_level = 1.5
 base_topic = 1.5
-cache_size = 1.5
 
 [broker]
 host = 1.5

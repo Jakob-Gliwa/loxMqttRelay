@@ -1,7 +1,6 @@
 [general]
 log_level = "INFO"
 base_topic = "myrelay/"
-cache_size = 100000
 
 [broker]
 host = "localhost"

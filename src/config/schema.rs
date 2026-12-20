@@ -6,7 +6,7 @@
 //! remote update may touch it at all.
 //!
 //! It exists because field names are addressed *flat*. A `config/set` payload
-//! names `cache_size`, not `general.cache_size`, so something has to map a bare
+//! names `ack_timeout`, not `broker.ack_timeout`, so something has to map a bare
 //! name onto a section. Rust cannot walk its own structs to build that map, so
 //! it is written down here - and [`super::tests`] asserts the table and the
 //! structs still agree, which is the part that would otherwise drift.
@@ -91,22 +91,30 @@ impl FieldKind {
     }
 }
 
-/// The most entries `cache_size` may ask for.
+/// Fields earlier releases had and this one dropped, with what became of them.
 ///
-/// Ten times the default. A ceiling is needed because the field can be set over
-/// MQTT, and an unbounded value used to be a crash on the next start: the caches
-/// it sizes allocated their full capacity up front, so `i64::MAX` overflowed the
-/// hash table and the restart the update triggers ran straight into it - with
-/// the value already written to the file, every start after that did too.
-pub(crate) const MAX_CACHE_SIZE: i128 = 1_000_000;
+/// Still found in files written by those releases, and possibly in automations
+/// that send a whole configuration over MQTT. Neither should stop working over
+/// a setting that no longer does anything, so both get a warning instead of
+/// the refusal an unknown name earns.
+pub(crate) const RETIRED_FIELDS: &[(&str, &str)] = &[(
+    "cache_size",
+    "the caches it sized were no longer used for anything",
+)];
+
+/// Why `name` is no longer a field, if it used to be one.
+pub(crate) fn retired(name: &str) -> Option<&'static str> {
+    RETIRED_FIELDS
+        .iter()
+        .find(|(retired, _)| *retired == name)
+        .map(|(_, why)| *why)
+}
 
 /// Something that has to be true of a value whose type already fits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Check {
     /// 1..=65535.
     Port,
-    /// `cache_size`: zero up to [`MAX_CACHE_SIZE`], never negative.
-    CacheSize,
     /// `ack_timeout`, in seconds: 1..=300.
     AckTimeout,
     /// One of the five level names, in any case.
@@ -176,13 +184,6 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         section: ConfigSection::General,
         kind: FieldKind::Str,
         checks: &[Check::NonBlankTopic],
-        protected: false,
-    },
-    FieldSpec {
-        name: "cache_size",
-        section: ConfigSection::General,
-        kind: FieldKind::Int,
-        checks: &[Check::CacheSize],
         protected: false,
     },
     // -- broker -------------------------------------------------------------

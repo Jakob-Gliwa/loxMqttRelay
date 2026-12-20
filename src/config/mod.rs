@@ -6,8 +6,8 @@
 //! ([`update_fields`]) and the whitelist sync ([`update_section`]).
 //!
 //! The shape of a field lives next door in [`schema`], not here, because field
-//! names are addressed flat: a payload names `cache_size`, not
-//! `general.cache_size`. What is here is the storage; what is there is the
+//! names are addressed flat: a payload names `ack_timeout`, not
+//! `broker.ack_timeout`. What is here is the storage; what is there is the
 //! mapping and the rules.
 //!
 //! [`update_fields`]: ConfigStore::update_fields
@@ -49,9 +49,6 @@ pub(crate) use validate::parse_sha256;
 pub(crate) struct GeneralConfig {
     pub(crate) log_level: String,
     pub(crate) base_topic: String,
-    /// Signed, and wide, because the value has to survive validation in order to
-    /// be named in the message that rejects it. Consumers clamp it themselves.
-    pub(crate) cache_size: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -180,7 +177,6 @@ impl Default for AppConfig {
             general: GeneralConfig {
                 log_level: "INFO".to_owned(),
                 base_topic: "myrelay/".to_owned(),
-                cache_size: 100_000,
             },
             broker: BrokerConfig {
                 host: "localhost".to_owned(),
@@ -241,7 +237,6 @@ impl AppConfig {
         match spec.name {
             "log_level" => CfgValue::Str(self.general.log_level.clone()),
             "base_topic" => CfgValue::Str(self.general.base_topic.clone()),
-            "cache_size" => CfgValue::Int(i128::from(self.general.cache_size)),
             "host" => CfgValue::Str(self.broker.host.clone()),
             "port" => CfgValue::Int(i128::from(self.broker.port)),
             "user" => opt_str(&self.broker.user),
@@ -289,7 +284,6 @@ impl AppConfig {
         match spec.name {
             "log_level" => self.general.log_level = text(&value),
             "base_topic" => self.general.base_topic = text(&value),
-            "cache_size" => self.general.cache_size = int(&value),
             "host" => self.broker.host = text(&value),
             "port" => self.broker.port = int(&value),
             "user" => self.broker.user = value.as_str().map(str::to_owned),
@@ -345,6 +339,10 @@ impl AppConfig {
             for (key, value) in entries {
                 match fields_of(section).find(|spec| spec.name == key) {
                     Some(spec) => config.set_field(spec, value.clone()),
+                    None if let Some(why) = schema::retired(key) => warnings.push(format!(
+                        "'{key}' in config section '{section_name}' no longer exists and is \
+                         ignored: {why}. Remove it from the file."
+                    )),
                     None => warnings.push(format!(
                         "Unknown field '{key}' in config section '{section_name}' will be ignored."
                     )),

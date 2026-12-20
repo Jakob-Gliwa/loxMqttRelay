@@ -1,7 +1,6 @@
 [general]
 log_level = 42
 base_topic = 42
-cache_size = 42
 
 [broker]
 host = 42

@@ -742,10 +742,10 @@ configuration and `config.toml` untouched - no restart is triggered either.
 
 Three things are refused:
 
-- **Wrong types and out-of-range values.** `{"cache_size": "many"}` is rejected
-  instead of being written to the file, and so is a `cache_size` above
-  1,000,000. Since an update restarts the relay, an unusable value would
-  otherwise leave it unable to start.
+- **Wrong types and out-of-range values.** `{"ack_timeout": "many"}` is rejected
+  instead of being written to the file, and so is an `ack_timeout` above 300.
+  Since an update restarts the relay, an unusable value would otherwise leave it
+  unable to start.
 - **Endpoints and credentials.** `host`, `port`, `user`, `password`, the
   broker TLS settings (`tls` and `tls_*`), `miniserver_ip`, `miniserver_port`,
   `miniserver_tls`, `miniserver_serial`, `miniserver_cert_sha256`,
@@ -816,8 +816,7 @@ Example response on `{base_topic}config/response`:
 {
     "general": {
         "log_level": "INFO",
-        "base_topic": "myrelay/",
-        "cache_size": 100000
+        "base_topic": "myrelay/"
     },
     "broker": {
         "host": "192.168.X.X",
