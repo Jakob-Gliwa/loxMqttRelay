@@ -117,6 +117,9 @@ pub(crate) enum Check {
     NonBlankTopic,
     /// Every entry compiles, and none of them is empty.
     RegexList,
+    /// A Miniserver serial: twelve hex digits, `:` and `-` ignored; empty for
+    /// none.
+    Serial,
 }
 
 /// One field, and everything about it that is not its value.
@@ -256,6 +259,20 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         section: ConfigSection::Miniserver,
         kind: FieldKind::Int,
         checks: &[Check::Port],
+        protected: true,
+    },
+    FieldSpec {
+        name: "miniserver_serial",
+        section: ConfigSection::Miniserver,
+        kind: FieldKind::OptStr,
+        checks: &[Check::Serial],
+        protected: true,
+    },
+    FieldSpec {
+        name: "miniserver_plaintext",
+        section: ConfigSection::Miniserver,
+        kind: FieldKind::Bool,
+        checks: &[],
         protected: true,
     },
     FieldSpec {

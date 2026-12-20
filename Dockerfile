@@ -88,7 +88,8 @@ WORKDIR /app
 # The only thing the binaries need from a filesystem: the system roots a broker
 # connection with `tls = true` and no `tls_ca_file` is verified against. Without
 # them every such connect fails with a certificate error. (The Miniserver side
-# does not read them: on 443 it pins the certificate, see the README.)
+# does not read them: its Loxone Cloud certificate is checked against the
+# Mozilla roots compiled into loxwebsocket, see the README.)
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 
 COPY --from=builder /out/ /usr/local/bin/

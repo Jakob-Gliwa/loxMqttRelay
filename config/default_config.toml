@@ -18,7 +18,9 @@ tls_client_key = ""
 
 [miniserver]
 miniserver_ip = "127.0.0.1"
-miniserver_port = 80
+miniserver_port = 443
+miniserver_serial = ""
+miniserver_plaintext = false
 miniserver_user = ""
 miniserver_pass = ""
 sync_with_miniserver = false

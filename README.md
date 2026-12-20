@@ -585,17 +585,46 @@ connection. There is no second path - the plain HTTP option has been removed.
 ```toml
 [miniserver]
 miniserver_ip = "192.168.X.X"
-miniserver_port = 80
+miniserver_port = 443
+miniserver_serial = ""          # learned on the first connection, then enforced
+miniserver_plaintext = false
 miniserver_user = "your-user"
 miniserver_pass = "your-password"
 ```
 
-`miniserver_port` is the port of the websocket handshake as well; `443` switches
-it to a secure connection. Because a Miniserver reached by IP presents a
-CloudDNS certificate whose name never matches the address dialled, that case
-pins the certificate on first use instead of validating it against the public
-root store. The connection is opened during startup, and its loss is what
-triggers the
+The websocket runs over TLS (`wss://`, and `https://` for the configuration
+download). A Miniserver reached by its IP presents a public Let's Encrypt
+certificate for `*.<serial>.dyndns.loxonecloud.com`, so the relay checks the
+chain against the public roots and the name against the Miniserver's **serial
+number** rather than the address it dialled. That keeps working when the
+certificate is renewed every few months, and it cannot be satisfied by any
+certificate other than the one issued for that Miniserver.
+
+| setting | default | meaning |
+|---|---|---|
+| `miniserver_port` | `443` | Port of the websocket handshake; any port other than the scheme's own is put in the URL. |
+| `miniserver_serial` | `""` | Twelve hex digits, on the device and in Loxone Config (`:` and `-` are ignored). |
+| `miniserver_plaintext` | `false` | Plain `ws://`/`http://`, for a Generation 1 Miniserver without TLS. |
+
+**The serial.** Left empty, it is learned from the certificate on the first
+connection and written to `config.toml` at once, with a warning in the log
+that names it - compare it with the one on the device. Until then the relay
+accepts any valid Loxone Cloud certificate, so on an untrusted network enter
+it yourself before the first start.
+
+**What has to be true on the Miniserver's side.** It needs its Loxone Cloud
+certificate, which it renews through `ca.loxonecloud.com`: a Miniserver without
+internet access lets it expire, and the relay then refuses to connect and says
+so. A certificate uploaded in Loxone Config instead is not supported over TLS
+yet. The host running the relay needs a correct clock.
+
+**Plain http.** `miniserver_plaintext = true` is for Miniservers without TLS.
+The login and the token stay encrypted (AES/RSA), but commands, values and the
+configuration file cross the network readable, and the relay warns about it on
+every start. `miniserver_port = 80` without it is refused at startup, naming
+both ways out: that is what every configuration from before TLS says.
+
+The connection is opened during startup, and its loss is what triggers the
 [whitelist resync](#automatic-resync-after-a-miniserver-restart).
 
 The connection provides:
@@ -603,7 +632,7 @@ The connection provides:
 - Token-based authentication, with the token refreshed before it expires
 - Automatic reconnection, retried for as long as it takes
 - A keepalive, so a dead connection is noticed without traffic
-- Support for both ws:// and wss:// (secure websocket) connections
+- TLS by default, verified against the Miniserver's serial; plain ws:// only on request
 
 What it does not provide is a confirmation per value. A command is written to
 the socket and that is the end of it - the Miniserver does not answer it, and
@@ -616,7 +645,7 @@ handshake per message. See [Delivery Guarantees](#delivery-guarantees).
 The Miniserver's own configuration file, for the
 [whitelist sync](#automatic-configuration-sync), comes over HTTP because those
 endpoints are not served over the websocket. The request rides on the websocket
-session all the same: it uses the session's TLS settings and certificate pin,
+session all the same: it uses the session's TLS settings and serial check,
 and is authenticated with a one-time hash of the session token, so the password
 never crosses the network and nothing read off the wire can be replayed.
 
@@ -657,7 +686,8 @@ Three things are refused:
   otherwise leave it unable to start.
 - **Endpoints and credentials.** `host`, `port`, `user`, `password`, the
   broker TLS settings (`tls` and `tls_*`), `miniserver_ip`, `miniserver_port`,
-  `miniserver_user` and `miniserver_pass` cannot be set over MQTT. Their values are valid, so no type check would catch
+  `miniserver_serial`, `miniserver_plaintext`, `miniserver_user` and
+  `miniserver_pass` cannot be set over MQTT. Their values are valid, so no type check would catch
   them - but pointing the relay at another host would make it authenticate
   there with your Miniserver credentials. Change these in `config.toml` and
   restart.

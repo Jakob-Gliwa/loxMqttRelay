@@ -124,12 +124,28 @@ pub(crate) fn value_problem(name: &str, checks: &[Check], value: &CfgValue) -> O
                 .filter(|s| strip_space(s).is_empty())
                 .map(|_| format!("'{name}' cannot be empty")),
             Check::RegexList => regex_problem(name, value),
+            Check::Serial => value.as_str().and_then(|s| serial_problem(name, s)),
         };
         if problem.is_some() {
             return problem;
         }
     }
     None
+}
+
+/// Why `text` is not a Miniserver serial. Empty means none is configured.
+fn serial_problem(name: &str, text: &str) -> Option<String> {
+    let digits: String = strip_space(text)
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-'))
+        .collect();
+    if digits.is_empty() || (digits.len() == 12 && digits.chars().all(|c| c.is_ascii_hexdigit())) {
+        return None;
+    }
+    Some(format!(
+        "'{name}' must be the Miniserver's serial number, twelve hex digits such as \
+         504F94A00000, got '{text}'"
+    ))
 }
 
 /// The first unusable pattern in a filter list.

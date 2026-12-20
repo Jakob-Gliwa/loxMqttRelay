@@ -1,0 +1,4 @@
+[miniserver]
+miniserver_serial = "50:4f:94:a0:00:00"
+miniserver_plaintext = true
+miniserver_port = 80

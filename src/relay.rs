@@ -57,7 +57,7 @@ impl Relay {
         let topics = MqttTopics::from_base(&snapshot.general.base_topic);
 
         let mqtt = MqttClient::build(&snapshot)?;
-        let miniserver = MiniserverClient::build(&snapshot);
+        let miniserver = MiniserverClient::build(&snapshot)?;
         let udp = UdpServer::build(&snapshot, mqtt.shared());
 
         let core = Core::new(
@@ -137,6 +137,7 @@ impl Relay {
             Arc::new(self.signals.clone()),
         )
         .await?;
+        self.remember_miniserver_serial();
 
         self.handle_miniserver_sync().await;
 
@@ -175,6 +176,24 @@ impl Relay {
             self.core.do_not_forward_patterns()
         );
         Ok(())
+    }
+
+    /// Write the serial the first connection learned to the file.
+    ///
+    /// Until it is there, every restart - and a `config/set` is one - accepts
+    /// whichever Loxone Cloud certificate answers first. Once it is, that
+    /// question is settled for good: the serial never changes.
+    fn remember_miniserver_serial(&self) {
+        let Some(serial) = self.miniserver.shared().miniserver_serial() else {
+            return;
+        };
+        if self.config.remember_miniserver_serial(&serial) {
+            warn!(
+                "Learned the Miniserver serial {serial} from its certificate and saved it as \
+                 'miniserver_serial'. Compare it with the serial on the device or in Loxone \
+                 Config: from now on only that Miniserver is accepted"
+            );
+        }
     }
 
     /// Close the inputs first, then the connections.

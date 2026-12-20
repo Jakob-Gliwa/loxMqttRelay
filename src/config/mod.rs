@@ -84,9 +84,26 @@ pub(crate) struct BrokerConfig {
 pub(crate) struct MiniserverConfig {
     pub(crate) miniserver_ip: String,
     pub(crate) miniserver_port: i64,
+    /// What the Miniserver's certificate has to be issued for, as
+    /// `*.{serial}.dyndns.loxonecloud.com`. `None` until the relay has learned
+    /// it from the first connection and written it here.
+    pub(crate) miniserver_serial: Option<String>,
+    /// Plain `http`/`ws` for a Miniserver without TLS (Generation 1).
+    pub(crate) miniserver_plaintext: bool,
     pub(crate) miniserver_user: String,
     pub(crate) miniserver_pass: String,
     pub(crate) sync_with_miniserver: bool,
+}
+
+impl MiniserverConfig {
+    /// The configured serial, or `None` when it is unset or blank - the file
+    /// spells an unset one as `""`.
+    pub(crate) fn serial(&self) -> Option<&str> {
+        self.miniserver_serial
+            .as_deref()
+            .map(crate::util::strip_space)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -147,7 +164,9 @@ impl Default for AppConfig {
             },
             miniserver: MiniserverConfig {
                 miniserver_ip: "127.0.0.1".to_owned(),
-                miniserver_port: 80,
+                miniserver_port: 443,
+                miniserver_serial: None,
+                miniserver_plaintext: false,
                 miniserver_user: String::new(),
                 miniserver_pass: String::new(),
                 sync_with_miniserver: true,
@@ -200,6 +219,8 @@ impl AppConfig {
             "tls_client_key" => opt_str(&self.broker.tls_client_key),
             "miniserver_ip" => CfgValue::Str(self.miniserver.miniserver_ip.clone()),
             "miniserver_port" => CfgValue::Int(i128::from(self.miniserver.miniserver_port)),
+            "miniserver_serial" => opt_str(&self.miniserver.miniserver_serial),
+            "miniserver_plaintext" => CfgValue::Bool(self.miniserver.miniserver_plaintext),
             "miniserver_user" => CfgValue::Str(self.miniserver.miniserver_user.clone()),
             "miniserver_pass" => CfgValue::Str(self.miniserver.miniserver_pass.clone()),
             "sync_with_miniserver" => CfgValue::Bool(self.miniserver.sync_with_miniserver),
@@ -245,6 +266,10 @@ impl AppConfig {
             "tls_client_key" => self.broker.tls_client_key = value.as_str().map(str::to_owned),
             "miniserver_ip" => self.miniserver.miniserver_ip = text(&value),
             "miniserver_port" => self.miniserver.miniserver_port = int(&value),
+            "miniserver_serial" => {
+                self.miniserver.miniserver_serial = value.as_str().map(str::to_owned)
+            }
+            "miniserver_plaintext" => self.miniserver.miniserver_plaintext = flag(&value),
             "miniserver_user" => self.miniserver.miniserver_user = text(&value),
             "miniserver_pass" => self.miniserver.miniserver_pass = text(&value),
             "sync_with_miniserver" => self.miniserver.sync_with_miniserver = flag(&value),
@@ -487,6 +512,24 @@ impl ConfigStore {
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, AppConfig> {
         self.config.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keep the Miniserver serial the first connection learned, so every later
+    /// one is held to it.
+    ///
+    /// Written straight away rather than with the next `config/set`: until it
+    /// is on disk, each restart learns it afresh and accepts whichever Loxone
+    /// certificate answers first. Never replaces a serial that is set.
+    pub(crate) fn remember_miniserver_serial(&self, serial: &str) -> bool {
+        {
+            let mut config = self.write();
+            if config.miniserver.serial().is_some() {
+                return false;
+            }
+            config.miniserver.miniserver_serial = Some(serial.to_owned());
+        }
+        self.save();
+        true
     }
 
     /// Write the configuration out, reporting rather than raising on failure.

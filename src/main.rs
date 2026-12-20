@@ -49,8 +49,10 @@ fn main() {
 
     let (signals, stop_rx) = Signals::new();
     let outcome = runtime.block_on(async move {
-        let relay = Arc::new(Relay::build(config, signals)?);
-        relay.run(stop_rx).await
+        // `run` reports its own failures; one here never got that far, so it
+        // is reported here.
+        let relay = Relay::build(config, signals).inspect_err(|e| error!("{e}"))?;
+        Arc::new(relay).run(stop_rx).await
     });
 
     runtime.shutdown_timeout(RUNTIME_GRACE);

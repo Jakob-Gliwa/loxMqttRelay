@@ -106,7 +106,7 @@ fn expected_problems(text: &str) -> Vec<String> {
 /// is what catches a field added to one and not the other.
 #[test]
 fn the_field_table_matches_the_model() {
-    assert_eq!(FIELDS.len(), 28, "28 fields across six sections");
+    assert_eq!(FIELDS.len(), 30, "30 fields across six sections");
 
     // Every section is represented, and the table is grouped by section in the
     // order the file is written.
@@ -134,7 +134,7 @@ fn no_field_name_is_shared_between_sections() {
 
 /// Every field can be read and written by name.
 ///
-/// `get_field` and `set_field` are two hand-written matches over the same 28
+/// `get_field` and `set_field` are two hand-written matches over the same 30
 /// names, and a field missing from either would otherwise fail silently: a
 /// `config/set` that appears to work and changes nothing.
 #[test]
@@ -422,6 +422,31 @@ fn a_local_section_update_is_not_subject_to_the_remote_rules() {
         ListMode::Set,
     );
     assert_eq!(store.snapshot().broker.host, "localhost");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A learned serial goes to disk at once, and only into an empty field: one
+/// that is configured is what the certificate was checked against, and nothing
+/// learned may replace it.
+#[test]
+fn a_learned_serial_is_saved_once_and_never_replaces_one() {
+    let dir = tempdir("learned-serial");
+    let file = dir.join("config.toml");
+    let mut config = AppConfig::default();
+    // How the file spells "unset".
+    config.miniserver.miniserver_serial = Some(String::new());
+    let store = ConfigStore::new(&file, config);
+
+    assert!(store.remember_miniserver_serial("504F94A00001"));
+    let saved = fs::read_to_string(&file).expect("written");
+    assert!(
+        saved.contains("miniserver_serial = \"504F94A00001\""),
+        "{saved}"
+    );
+
+    assert!(!store.remember_miniserver_serial("504F94FFFFFF"));
+    assert_eq!(store.snapshot().miniserver.serial(), Some("504F94A00001"));
+    assert_eq!(fs::read_to_string(&file).expect("written"), saved);
     let _ = fs::remove_dir_all(&dir);
 }
 

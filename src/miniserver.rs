@@ -21,7 +21,7 @@ use loxwebsocket::{
 };
 use tokio::sync::mpsc;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, MiniserverConfig};
 use crate::egress::{Egress, EgressError};
 use crate::error::RelayError;
 use crate::util::{lock_recover, loggable};
@@ -141,12 +141,18 @@ impl MsShared {
     /// The Miniserver's configuration XML, fetched over this session.
     ///
     /// Authenticated with the session's token rather than the password, and
-    /// over the same TLS settings and certificate pin as the websocket.
+    /// over the same TLS settings and serial check as the websocket.
     pub(crate) async fn config_xml(&self) -> Result<Vec<u8>, SyncError> {
         let Some(client) = self.client.load_full() else {
             return Err(SyncError::NotConnected);
         };
         Ok(client.config_xml().await?)
+    }
+
+    /// The serial the Miniserver's certificate was checked against: configured,
+    /// or learned on this connection. `None` over plain http.
+    pub(crate) fn miniserver_serial(&self) -> Option<String> {
+        self.client.load_full()?.miniserver_serial()
     }
 
     /// Wind the session down, killing its token on the way out.
@@ -261,20 +267,98 @@ async fn lifecycle_worker(
     debug!("Miniserver lifecycle worker stopped");
 }
 
+/// Where the websocket goes, and how what answers there is checked.
+#[derive(Debug, PartialEq, Eq)]
+struct Endpoint {
+    url: String,
+    tls: TlsMode,
+    plaintext: bool,
+}
+
 /// The base URL and TLS policy for a configured Miniserver.
 ///
-/// HTTPS only on 443, and the port spelled out unless it is a default. The pin
-/// mode matters because a
-/// Miniserver reached by IP presents a CloudDNS certificate whose name never
-/// matches the address dialled, so WebPKI validation cannot succeed.
-fn endpoint(ip: &str, port: u16) -> (String, TlsMode) {
-    if port == 443 {
-        return (format!("https://{ip}"), TlsMode::PinOnFirstUse);
+/// TLS unless `miniserver_plaintext` says otherwise. A Miniserver reached by IP
+/// presents a public certificate for `*.{serial}.dyndns.loxonecloud.com`, so
+/// the chain is checked as usual and the name against the serial instead of the
+/// address dialled - [`TlsMode::LoxoneCloud`]. Without a configured serial the
+/// first certificate teaches it, and [`Relay`](crate::Relay) writes it to the
+/// file so that happens once.
+///
+/// Port 80 without the opt-in is refused rather than tried over TLS: it is
+/// what every configuration from before TLS says, and a TLS handshake against
+/// a plain HTTP port fails with nothing in the message that points here.
+fn endpoint(ip: &str, miniserver: &MiniserverConfig) -> Result<Endpoint, RelayError> {
+    let port = u16::try_from(miniserver.miniserver_port)
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| {
+            RelayError::Miniserver(format!(
+                "'miniserver_port' {} is not a port",
+                miniserver.miniserver_port
+            ))
+        })?;
+
+    if miniserver.miniserver_plaintext {
+        let url = match port {
+            80 => format!("http://{ip}"),
+            _ => format!("http://{ip}:{port}"),
+        };
+        return Ok(Endpoint {
+            url,
+            // Unused over http; the default only keeps the type whole.
+            tls: TlsMode::default(),
+            plaintext: true,
+        });
     }
+
     if port == 80 {
-        return (format!("http://{ip}"), TlsMode::WebPki);
+        return Err(RelayError::Miniserver(
+            "'miniserver_port' is 80, which is plain http, and the relay connects over TLS by \
+             default. Either set 'miniserver_port = 443' (a Generation 2 Miniserver; optionally \
+             'miniserver_serial' to the serial number from the device or Loxone Config), or set \
+             'miniserver_plaintext = true' for a Miniserver without TLS"
+                .to_owned(),
+        ));
     }
-    (format!("http://{ip}:{port}"), TlsMode::WebPki)
+
+    let url = match port {
+        443 => format!("https://{ip}"),
+        _ => format!("https://{ip}:{port}"),
+    };
+    Ok(Endpoint {
+        url,
+        tls: TlsMode::LoxoneCloud {
+            serial: miniserver.serial().map(str::to_owned),
+        },
+        plaintext: false,
+    })
+}
+
+/// The crate's connect error, with what usually causes it when it is a
+/// certificate the relay refused.
+///
+/// The crate reports what rustls said; the operator needs to know which knob
+/// that points at, and the three common ones are each outside the relay.
+fn explain_connect_error(error: &LoxError) -> String {
+    let detail = error.to_string();
+    let LoxError::Tls(_) = error else {
+        return detail;
+    };
+    let lower = detail.to_ascii_lowercase();
+    let hint = if lower.contains("expired") || lower.contains("notvalidyet") {
+        "the Miniserver's certificate is outside its validity period. It renews it through \
+         ca.loxonecloud.com every few months, so check that the Miniserver reaches the \
+         internet, and that this host's clock is right"
+    } else if lower.contains("notvalidforname") || lower.contains("not valid for name") {
+        "the certificate is not for the configured 'miniserver_serial' - check the serial, \
+         and 'miniserver_ip'"
+    } else if lower.contains("unknownissuer") || lower.contains("unknown issuer") {
+        "the certificate is not a public Loxone Cloud one. A Miniserver with a certificate \
+         uploaded in Loxone Config is not supported over TLS yet"
+    } else {
+        "a Miniserver without TLS (Generation 1) needs 'miniserver_plaintext = true'"
+    };
+    format!("{detail} ({hint})")
 }
 
 /// The relay's Miniserver websocket.
@@ -284,8 +368,7 @@ fn endpoint(ip: &str, port: u16) -> (String, TlsMode) {
 /// through.
 pub(crate) struct MiniserverClient {
     shared: Arc<MsShared>,
-    url: String,
-    tls: TlsMode,
+    endpoint: Endpoint,
     user: String,
     password: String,
 }
@@ -309,7 +392,7 @@ pub(crate) async fn connect_with(
     info!("Connecting to the Miniserver websocket at {url}");
     let client = LoxClient::connect(cfg, RelayHandler { events: events_tx })
         .await
-        .map_err(|e| RelayError::Miniserver(e.to_string()))?;
+        .map_err(|e| RelayError::Miniserver(explain_connect_error(&e)))?;
     shared.client.store(Some(Arc::new(client)));
     Ok(())
 }
@@ -317,23 +400,28 @@ pub(crate) async fn connect_with(
 impl MiniserverClient {
     pub(crate) fn connect_config(&self) -> ConnectConfig {
         ConnectConfig {
-            tls: self.tls.clone(),
+            tls: self.endpoint.tls.clone(),
+            allow_plaintext: self.endpoint.plaintext,
             // The relay writes, it does not listen: without the event table
             // there is nothing to receive and no event slot to occupy on the
             // Miniserver.
             receive_updates: false,
             command_channel_depth: COMMAND_CHANNEL_DEPTH,
             client_info: CLIENT_INFO.to_owned(),
-            ..ConnectConfig::new(self.url.clone(), self.user.clone(), self.password.clone())
+            ..ConnectConfig::new(
+                self.endpoint.url.clone(),
+                self.user.clone(),
+                self.password.clone(),
+            )
         }
     }
 
     pub(crate) fn url(&self) -> String {
-        self.url.clone()
+        self.endpoint.url.clone()
     }
 
     /// The websocket client as the relay builds it, from the loaded configuration.
-    pub(crate) fn build(config: &AppConfig) -> Self {
+    pub(crate) fn build(config: &AppConfig) -> Result<Self, RelayError> {
         let miniserver = &config.miniserver;
         // The configured address may carry a port of its own; the port field is
         // what decides the scheme, so only the host part is used here.
@@ -342,18 +430,35 @@ impl MiniserverClient {
             .split(':')
             .next()
             .unwrap_or(&miniserver.miniserver_ip);
-        let port = u16::try_from(miniserver.miniserver_port).unwrap_or(80);
 
-        let (url, tls) = endpoint(ip, port);
-        info!("Miniserver websocket configured for {url}");
+        let endpoint = endpoint(ip, miniserver)?;
+        if endpoint.plaintext {
+            warn!(
+                "Miniserver websocket configured for {} without TLS ('miniserver_plaintext'): \
+                 commands and values cross the network readable",
+                endpoint.url
+            );
+        } else {
+            match miniserver.serial() {
+                Some(serial) => info!(
+                    "Miniserver websocket configured for {}, certificate checked against serial \
+                     {serial}",
+                    endpoint.url
+                ),
+                None => info!(
+                    "Miniserver websocket configured for {}; the serial is learned from its \
+                     certificate on this first connection and saved",
+                    endpoint.url
+                ),
+            }
+        }
 
-        MiniserverClient {
+        Ok(MiniserverClient {
             shared: Arc::new(MsShared::new()),
-            url,
-            tls,
+            endpoint,
             user: miniserver.miniserver_user.clone(),
             password: miniserver.miniserver_pass.clone(),
-        }
+        })
     }
 }
 
@@ -361,21 +466,81 @@ impl MiniserverClient {
 mod tests {
     use super::*;
 
-    /// The scheme has to follow the configured port, because only 443 is
-    /// served over TLS - and an IP behind TLS needs the pin mode.
+    fn miniserver(port: i64, serial: Option<&str>, plaintext: bool) -> MiniserverConfig {
+        let mut config = AppConfig::default().miniserver;
+        config.miniserver_port = port;
+        config.miniserver_serial = serial.map(str::to_owned);
+        config.miniserver_plaintext = plaintext;
+        config
+    }
+
+    /// TLS by default, checked against the serial when there is one, and the
+    /// port spelled out only when it is not the scheme's own.
     #[test]
-    fn the_endpoint_follows_the_configured_port() {
+    fn tls_is_the_default_and_checks_the_serial() {
+        let tls = endpoint("10.0.0.1", &miniserver(443, Some("504F94A00000"), false)).unwrap();
         assert_eq!(
-            endpoint("10.0.0.1", 80),
-            ("http://10.0.0.1".to_string(), TlsMode::WebPki)
+            tls,
+            Endpoint {
+                url: "https://10.0.0.1".to_owned(),
+                tls: TlsMode::LoxoneCloud {
+                    serial: Some("504F94A00000".to_owned())
+                },
+                plaintext: false,
+            }
         );
+
+        let learning = endpoint("10.0.0.1", &miniserver(8443, Some(" "), false)).unwrap();
+        assert_eq!(learning.url, "https://10.0.0.1:8443");
+        assert_eq!(learning.tls, TlsMode::LoxoneCloud { serial: None });
+        assert!(!learning.plaintext);
+    }
+
+    /// Plain http only when asked for, and then on whatever port is set.
+    #[test]
+    fn plaintext_needs_the_opt_in() {
+        let plain = endpoint("10.0.0.1", &miniserver(80, None, true)).unwrap();
+        assert_eq!(plain.url, "http://10.0.0.1");
+        assert!(plain.plaintext);
+        let other = endpoint("10.0.0.1", &miniserver(8080, None, true)).unwrap();
+        assert_eq!(other.url, "http://10.0.0.1:8080");
+    }
+
+    /// Port 80 is what every configuration from before TLS says. Trying TLS
+    /// there would fail on the handshake, with nothing that says why; the
+    /// refusal names both ways out instead.
+    #[test]
+    fn port_80_without_the_opt_in_is_refused_with_both_ways_out() {
+        let Err(RelayError::Miniserver(message)) =
+            endpoint("10.0.0.1", &miniserver(80, None, false))
+        else {
+            panic!("port 80 without the opt-in has to be refused");
+        };
+        assert!(message.contains("miniserver_port = 443"), "{message}");
+        assert!(message.contains("miniserver_plaintext = true"), "{message}");
+    }
+
+    /// The common certificate failures point at their cause.
+    #[test]
+    fn a_refused_certificate_says_what_to_check() {
+        let explain = |rustls: &str| explain_connect_error(&LoxError::Tls(rustls.to_owned()));
+        assert!(explain("TLS handshake: invalid peer certificate: Expired").contains("clock"));
+        assert!(
+            explain("TLS handshake: invalid peer certificate: NotValidForName")
+                .contains("miniserver_serial")
+        );
+        assert!(
+            explain("TLS handshake: invalid peer certificate: UnknownIssuer")
+                .contains("uploaded in Loxone Config")
+        );
+        assert!(
+            explain("TLS handshake: received corrupt message").contains("miniserver_plaintext")
+        );
+        // Anything that is not about the certificate is passed through as is.
         assert_eq!(
-            endpoint("10.0.0.1", 8080),
-            ("http://10.0.0.1:8080".to_string(), TlsMode::WebPki)
+            explain_connect_error(&LoxError::NotConnected),
+            LoxError::NotConnected.to_string()
         );
-        let (url, tls) = endpoint("10.0.0.1", 443);
-        assert_eq!(url, "https://10.0.0.1");
-        assert!(matches!(tls, TlsMode::PinOnFirstUse));
     }
 
     /// Without a connection a write must be refused rather than queued, and it
