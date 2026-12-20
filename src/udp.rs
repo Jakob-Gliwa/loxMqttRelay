@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use bytes::Bytes;
 use bytestring::ByteString;
 use log::{Level, debug, error, info, log_enabled, warn};
 use tokio::net::UdpSocket;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::config::AppConfig;
@@ -34,6 +35,17 @@ const MAX_TRACKED_REJECTED_SOURCES: usize = 64;
 
 /// The largest payload a UDP datagram can carry, so nothing is ever truncated.
 const MAX_DATAGRAM: usize = 65_535;
+
+/// How many datagrams may be on their way to the broker at once.
+///
+/// Each one is a task holding its topic and payload until the publish is
+/// handed over, and that waits whenever the broker is slow. Without a ceiling a
+/// burst - or a flood from a spoofed sender address, which the source filter
+/// cannot tell apart - grows them without limit. A Miniserver sends a handful
+/// at a time and the queue is normally empty, so this is generous: past it,
+/// datagrams are dropped and counted rather than queued. At the largest
+/// datagram it bounds what they can hold to 64 MiB.
+const MAX_IN_FLIGHT_PUBLISHES: usize = 1024;
 
 /// How long to wait between attempts to resolve a configured sender that did
 /// not resolve at startup. Every datagram is dropped in the meantime, so this
@@ -726,6 +738,46 @@ fn format_properties(properties: &Option<UserProperties>) -> String {
     }
 }
 
+/// The datagrams on their way to the broker, and those turned away for lack
+/// of room; see [`MAX_IN_FLIGHT_PUBLISHES`].
+struct Backlog {
+    slots: Arc<Semaphore>,
+    /// Dropped since the last one that got through. Logged as a count once
+    /// there is room again, so a flood costs two log lines, not one per datagram.
+    shed: AtomicU64,
+}
+
+impl Backlog {
+    fn new(capacity: usize) -> Self {
+        Backlog {
+            slots: Arc::new(Semaphore::new(capacity)),
+            shed: AtomicU64::new(0),
+        }
+    }
+
+    /// A slot for one publish, or `None` if every slot is taken.
+    fn admit(&self, addr: SocketAddr) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        match Arc::clone(&self.slots).try_acquire_owned() {
+            Ok(permit) => {
+                let shed = self.shed.swap(0, Ordering::Relaxed);
+                if shed > 0 {
+                    warn!("UDP-IN has room again; {shed} datagram(s) were dropped meanwhile");
+                }
+                Some(permit)
+            }
+            Err(_) => {
+                if self.shed.fetch_add(1, Ordering::Relaxed) == 0 {
+                    warn!(
+                        "UDP-IN dropping datagrams: {MAX_IN_FLIGHT_PUBLISHES} are already waiting \
+                         for the broker (first dropped from {addr})"
+                    );
+                }
+                None
+            }
+        }
+    }
+}
+
 /// Parse one datagram and hand the result to MQTT.
 ///
 /// The publish is spawned rather than awaited: it can block on the client's
@@ -735,6 +787,7 @@ fn format_properties(properties: &Option<UserProperties>) -> String {
 fn handle_datagram(
     shared: &Arc<MqttShared>,
     reserved: &HashSet<String>,
+    backlog: &Backlog,
     data: &[u8],
     addr: SocketAddr,
 ) {
@@ -771,6 +824,12 @@ fn handle_datagram(
         );
     }
 
+    // Checked last, so only a datagram that would really be published takes a
+    // slot, and before the copies below, so a dropped one costs nothing more.
+    let Some(permit) = backlog.admit(addr) else {
+        return;
+    };
+
     let shared = Arc::clone(shared);
     // The datagram buffer is gone by the time the task runs, so both have to be
     // taken out of it. Handed over as the refcounted types the publish wants, so
@@ -787,6 +846,7 @@ fn handle_datagram(
         let _ = shared
             .publish(topic, payload, retain, properties, Some(addr))
             .await;
+        drop(permit);
     });
 }
 
@@ -799,6 +859,7 @@ async fn serve(
     shutdown: Arc<Notify>,
 ) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
+    let backlog = Backlog::new(MAX_IN_FLIGHT_PUBLISHES);
     loop {
         tokio::select! {
             _ = shutdown.notified() => break,
@@ -810,7 +871,7 @@ async fn serve(
             received = socket.recv_from(&mut buf) => match received {
                 Ok((len, addr)) => {
                     if filter.allows(addr.ip()) {
-                        handle_datagram(&shared, &reserved, &buf[..len], addr);
+                        handle_datagram(&shared, &reserved, &backlog, &buf[..len], addr);
                     }
                 }
                 Err(e) => {
@@ -1009,6 +1070,24 @@ impl UdpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Past the ceiling a datagram is turned away instead of queued, the
+    /// turned-away ones are counted, and a slot freed by a finished publish is
+    /// usable again - with the count reset, so it is reported once.
+    #[test]
+    fn the_backlog_sheds_past_its_ceiling_and_recovers() {
+        let backlog = Backlog::new(2);
+        let addr: SocketAddr = "192.168.1.10:4711".parse().unwrap();
+        let first = backlog.admit(addr).expect("room for the first");
+        let _second = backlog.admit(addr).expect("room for the second");
+        assert!(backlog.admit(addr).is_none());
+        assert!(backlog.admit(addr).is_none());
+        assert_eq!(backlog.shed.load(Ordering::Relaxed), 2);
+
+        drop(first);
+        assert!(backlog.admit(addr).is_some());
+        assert_eq!(backlog.shed.load(Ordering::Relaxed), 0);
+    }
 
     /// The parse result in the shape the table below reads best in: the command
     /// as a word, owned strings, properties as plain pairs.
@@ -1686,6 +1765,7 @@ mod tests {
         handle_datagram(
             &shared,
             &reserved_topics("myrelay/"),
+            &Backlog::new(MAX_IN_FLIGHT_PUBLISHES),
             b"retain home/status online",
             addr,
         );
