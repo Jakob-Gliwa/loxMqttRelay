@@ -281,9 +281,11 @@ struct Endpoint {
     url: String,
     tls: TlsMode,
     plaintext: bool,
-    /// Plain http only because `auto` fell back to it for a port other than
-    /// 443: the configuration from before TLS, which earns a warning.
-    legacy: bool,
+    /// Chosen by `auto`, which has the startup failure point at the explicit
+    /// modes: a Miniserver that does not answer TLS on 443 needs one.
+    auto: bool,
+    /// The configured port, when `auto` dialled 443 instead.
+    ignored_port: Option<u16>,
 }
 
 /// The base URL and TLS policy for a configured Miniserver.
@@ -306,8 +308,14 @@ struct Endpoint {
 ///   neither the issuer nor the expiry matters: for a certificate the operator
 ///   uploaded that no public root vouches for.
 /// * `off` - plain http, for a Miniserver without TLS.
-/// * `auto`, the default - `loxonecloud` on 443 and plain http elsewhere, which
-///   is what a configuration from before TLS meant by its port.
+/// * `auto`, the default - `loxonecloud` on 443, whatever `miniserver_port`
+///   says. It used to read any other port as plain http, which left every
+///   configuration from before TLS open to whoever could redirect its traffic:
+///   without TLS nothing proves who answers, so a man in the middle can swap
+///   the RSA key the login is encrypted with and take the token. There is no
+///   fallback to http when 443 fails, because blocking 443 would then be enough
+///   to force it. A Miniserver without TLS needs `off`, another TLS port an
+///   explicit mode.
 fn endpoint(ip: &str, miniserver: &MiniserverConfig) -> Result<Endpoint, RelayError> {
     let refuse = |detail: String| Err(RelayError::Miniserver(detail));
     let port = match u16::try_from(miniserver.miniserver_port) {
@@ -320,12 +328,17 @@ fn endpoint(ip: &str, miniserver: &MiniserverConfig) -> Result<Endpoint, RelayEr
         }
     };
     let mode = miniserver.tls_mode();
+    let (port, ignored_port) = match port {
+        443 => (443, None),
+        other if mode == "auto" => (443, Some(other)),
+        other => (other, None),
+    };
 
     // Under `loxonecloud` the fingerprint is the key the relay remembered, so
     // it belongs there too; `webpki` and `off` have no use for one.
     let fingerprint = match miniserver.cert_sha256() {
         None => None,
-        Some(_) if matches!(mode.as_str(), "webpki" | "off") || (mode == "auto" && port != 443) => {
+        Some(_) if matches!(mode.as_str(), "webpki" | "off") => {
             return refuse(format!(
                 "'miniserver_cert_sha256' is set but 'miniserver_tls' is '{mode}', which does \
                  not use it; clear it"
@@ -341,7 +354,7 @@ fn endpoint(ip: &str, miniserver: &MiniserverConfig) -> Result<Endpoint, RelayEr
         },
     };
 
-    let plain = |legacy: bool| Endpoint {
+    let plain = || Endpoint {
         url: match port {
             80 => format!("http://{ip}"),
             _ => format!("http://{ip}:{port}"),
@@ -349,7 +362,8 @@ fn endpoint(ip: &str, miniserver: &MiniserverConfig) -> Result<Endpoint, RelayEr
         // Unused over http; the default only keeps the type whole.
         tls: TlsMode::default(),
         plaintext: true,
-        legacy,
+        auto: false,
+        ignored_port: None,
     };
     let secure = |tls: TlsMode| Endpoint {
         url: match port {
@@ -358,7 +372,8 @@ fn endpoint(ip: &str, miniserver: &MiniserverConfig) -> Result<Endpoint, RelayEr
         },
         tls,
         plaintext: false,
-        legacy: false,
+        auto: mode == "auto",
+        ignored_port,
     };
     let loxone_cloud = |expired: ExpiredCertificates| {
         let mut options = LoxoneCloudOptions::default().with_expired(expired);
@@ -372,9 +387,8 @@ fn endpoint(ip: &str, miniserver: &MiniserverConfig) -> Result<Endpoint, RelayEr
     };
 
     let endpoint = match mode.as_str() {
-        "auto" if port == 443 => secure(loxone_cloud(ExpiredCertificates::Reject)),
-        "auto" => plain(true),
-        "off" => plain(false),
+        "auto" => secure(loxone_cloud(ExpiredCertificates::Reject)),
+        "off" => plain(),
         "loxonecloud" => secure(loxone_cloud(ExpiredCertificates::Reject)),
         // With a key on file only that key passes; without one, the first
         // expired certificate teaches it and the relay writes it down.
@@ -460,10 +474,10 @@ impl MiniserverClient {
 
 /// Open the websocket and start the lifecycle worker.
 pub(crate) async fn connect_with(
-    shared: Arc<MsShared>,
-    cfg: ConnectConfig,
+    miniserver: &MiniserverClient,
     resync: Arc<dyn crate::signals::ResyncTrigger>,
 ) -> Result<(), RelayError> {
+    let cfg = miniserver.connect_config();
     let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_DEPTH);
     tokio::spawn(lifecycle_worker(events_rx, resync));
 
@@ -473,8 +487,18 @@ pub(crate) async fn connect_with(
     );
     let client = LoxClient::connect(cfg, RelayHandler { events: events_tx })
         .await
-        .map_err(|e| RelayError::Miniserver(explain_connect_error(&e)))?;
-    shared.client.store(Some(Arc::new(client)));
+        .map_err(|e| {
+            let mut detail = explain_connect_error(&e);
+            if miniserver.endpoint.auto && !matches!(e, LoxError::Tls(_)) {
+                detail.push_str(
+                    " (under 'miniserver_tls = \"auto\"' the relay connects over TLS on 443 \
+                     only; a Generation 1 Miniserver needs 'miniserver_tls = \"off\"', a \
+                     different TLS port an explicit mode such as \"loxonecloud\")",
+                );
+            }
+            RelayError::Miniserver(detail)
+        })?;
+    miniserver.shared.client.store(Some(Arc::new(client)));
     Ok(())
 }
 
@@ -509,15 +533,15 @@ impl MiniserverClient {
             .unwrap_or(&miniserver.miniserver_ip);
 
         let endpoint = endpoint(ip, miniserver)?;
-        if endpoint.legacy {
+        if let Some(port) = endpoint.ignored_port {
             warn!(
-                "Miniserver websocket configured for {} WITHOUT TLS: commands, values and the \
-                 configuration file cross the network readable. Set 'miniserver_port = 443' for \
-                 TLS (Generation 2), or 'miniserver_tls = \"off\"' to keep plain http and \
-                 silence this. A later release will require one of the two",
-                endpoint.url
+                "'miniserver_port = {port}' is ignored: under 'miniserver_tls = \"auto\"' the \
+                 relay always connects over TLS on 443. Set 'miniserver_port = 443' to silence \
+                 this. A Generation 1 Miniserver, which has no TLS, needs 'miniserver_tls = \
+                 \"off\"'; another TLS port needs an explicit mode such as \"loxonecloud\""
             );
-        } else if endpoint.plaintext {
+        }
+        if endpoint.plaintext {
             info!(
                 "Miniserver websocket configured for {} without TLS ('miniserver_tls = \"off\"')",
                 endpoint.url
@@ -576,17 +600,21 @@ mod tests {
         }
     }
 
-    /// `auto` reads the port the way a configuration from before TLS meant
-    /// it: 443 is TLS, anything else plain http - and the latter is flagged so
-    /// the relay warns about it.
+    /// `auto` is TLS on 443 whatever the port says, and never plain http: a
+    /// port from before TLS is ignored and reported, not obeyed.
     #[test]
-    fn auto_keeps_what_the_port_used_to_mean() {
-        let legacy = endpoint("10.0.0.1", &miniserver(80, "auto")).unwrap();
-        assert_eq!(legacy.url, "http://10.0.0.1");
-        assert!(legacy.plaintext && legacy.legacy);
-        let other = endpoint("10.0.0.1", &miniserver(8080, "auto")).unwrap();
-        assert_eq!(other.url, "http://10.0.0.1:8080");
-        assert!(other.legacy);
+    fn auto_always_means_tls_on_443() {
+        for (port, ignored) in [(80, Some(80)), (8080, Some(8080)), (443, None)] {
+            let auto = endpoint("10.0.0.1", &miniserver(port, "auto")).unwrap();
+            assert_eq!(auto.url, "https://10.0.0.1", "{port}");
+            assert!(!auto.plaintext && auto.auto, "{port}");
+            assert_eq!(auto.ignored_port, ignored);
+            assert!(matches!(auto.tls, TlsMode::LoxoneCloud(_)), "{port}");
+        }
+        // An explicit mode keeps its port.
+        let explicit = endpoint("10.0.0.1", &miniserver(8443, "loxonecloud")).unwrap();
+        assert_eq!(explicit.url, "https://10.0.0.1:8443");
+        assert_eq!(explicit.ignored_port, None);
 
         let mut config = miniserver(443, "auto");
         config.miniserver_serial = Some("504F94A00000".to_owned());
@@ -598,7 +626,8 @@ mod tests {
                     LoxoneCloudOptions::default().with_serial("504F94A00000")
                 ),
                 plaintext: false,
-                legacy: false,
+                auto: true,
+                ignored_port: None,
             }
         );
     }
@@ -643,7 +672,7 @@ mod tests {
         assert_eq!(spki_sha256[..3], [0xab, 0xcd, 0xef]);
 
         let off = endpoint("10.0.0.1", &miniserver(80, "off")).unwrap();
-        assert!(off.plaintext && !off.legacy);
+        assert!(off.plaintext && !off.auto);
     }
 
     /// Settings that contradict each other are refused at startup, each with
@@ -654,11 +683,15 @@ mod tests {
 
         // A fingerprint is the pin under `pinned` and the remembered key under
         // the Loxone Cloud modes; nothing else has a use for one.
-        for (port, mode) in [(443, "webpki"), (80, "off"), (80, "auto")] {
+        for (port, mode) in [(443, "webpki"), (80, "off")] {
             let mut stray = miniserver(port, mode);
             stray.miniserver_cert_sha256 = Some(PIN.to_owned());
             assert!(refusal(&stray).contains("does not use it"), "{mode}");
         }
+        // `auto` is a Loxone Cloud mode on any port now, so the key belongs.
+        let mut auto = miniserver(80, "auto");
+        auto.miniserver_cert_sha256 = Some(PIN.to_owned());
+        assert!(endpoint("10.0.0.1", &auto).is_ok());
         let mut garbled = miniserver(443, "loxonecloud");
         garbled.miniserver_cert_sha256 = Some("abc".to_owned());
         assert!(refusal(&garbled).contains("not a SHA-256 fingerprint"));

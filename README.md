@@ -613,7 +613,7 @@ miniserver_pass = "your-password"
 | `webpki` | a certificate uploaded in Loxone Config that a public CA issued | the public chain, and the name against `miniserver_ip`, which then has to be that name |
 | `pinned` | a certificate you uploaded in Loxone Config that no public CA vouches for | only the public key, against `miniserver_cert_sha256`; issuer and expiry do not matter |
 | `off` | a Generation 1 Miniserver without TLS | nothing - plain `ws://`/`http://` |
-| `auto` | configurations from before TLS; the default when the field is missing | `loxonecloud` on port 443, `off` on any other port, with a warning on every start |
+| `auto` | configurations from before TLS; the default when the field is missing | `loxonecloud`, always on port 443; another `miniserver_port` is ignored with a warning |
 
 **`loxonecloud`.** A Miniserver presents a public Let's Encrypt certificate for
 `*.<serial>.dyndns.loxonecloud.com`, so the relay checks the chain against the
@@ -674,14 +674,23 @@ whatever key it names, without a chain or an expiry date behind it, so a
 fingerprint taken through someone sitting in between pins them for good. The
 file is the one source they cannot have touched.
 
-**`off` and `auto`.** Without TLS the login and the token stay encrypted
-(AES/RSA), but commands, values and the configuration file cross the network
-readable. `auto` keeps a configuration from before TLS working as it did -
-port 443 meant TLS, anything else plain http - and warns on every start where
-that is plain http. Set `miniserver_port = 443` (and, for clarity,
-`miniserver_tls = "loxonecloud"`), or `miniserver_tls = "off"` to keep plain
-http deliberately. A later release will stop falling back to plain http under
-`auto`.
+**`off`.** Without TLS nothing proves that the Miniserver is the one
+answering. Commands, values and the configuration file cross the network
+readable, and the login is no safer: it is encrypted with an RSA key the
+Miniserver sends, and someone who can redirect the traffic (ARP or DNS spoofing
+on the LAN) sends their own instead, decrypts the login, passes it on and keeps
+a token that is valid for weeks. Use `off` only for a Generation 1 Miniserver,
+which has no TLS, and only on a network you trust.
+
+**`auto`.** The default when `miniserver_tls` is missing, so it is what every
+configuration from before TLS runs on. It always connects with `loxonecloud`
+on port 443 and ignores `miniserver_port`, with a warning when that says
+something else - such a file usually says 80, which used to mean plain http.
+It never falls back to http: if 443 does not answer, the relay stops and says
+which mode to set, because a fallback would let anyone who can block 443 force
+plain http. A Generation 1 Miniserver needs `miniserver_tls = "off"` with its
+port; a Miniserver serving TLS on another port needs an explicit mode such as
+`loxonecloud`, which uses `miniserver_port` as given.
 
 Settings that contradict each other - `pinned` without a fingerprint, a
 fingerprint under `webpki` or `off`, a TLS mode on port 80 - stop the relay at

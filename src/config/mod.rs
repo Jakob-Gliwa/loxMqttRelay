@@ -193,8 +193,9 @@ impl Default for AppConfig {
             },
             miniserver: MiniserverConfig {
                 miniserver_ip: "127.0.0.1".to_owned(),
-                // 80 and `auto` keep a file from before TLS doing what it did;
-                // the shipped default_config.toml asks for 443.
+                // A file from before TLS has no `miniserver_tls`, and `auto`
+                // connects over TLS on 443 whatever this says; the shipped
+                // default_config.toml names both.
                 miniserver_port: 80,
                 miniserver_tls: "auto".to_owned(),
                 miniserver_serial: None,

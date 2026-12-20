@@ -131,12 +131,7 @@ impl Relay {
 
     /// The startup sequence, in the order that matters.
     async fn start(&self) -> Result<(), RelayError> {
-        crate::miniserver::connect_with(
-            self.miniserver.shared(),
-            self.miniserver.connect_config(),
-            Arc::new(self.signals.clone()),
-        )
-        .await?;
+        crate::miniserver::connect_with(&self.miniserver, Arc::new(self.signals.clone())).await?;
         self.remember_miniserver_serial();
         self.remember_miniserver_key();
 
