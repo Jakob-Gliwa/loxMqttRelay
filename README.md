@@ -599,7 +599,7 @@ miniserver_pass = "your-password"
 |---|---|---|
 | `loxonecloud` | a Generation 2 Miniserver reached by IP - the usual case | the public chain, and the name `*.<serial>.dyndns.loxonecloud.com` against `miniserver_serial` |
 | `webpki` | a certificate uploaded in Loxone Config that a public CA issued | the public chain, and the name against `miniserver_ip`, which then has to be that name |
-| `pinned` | a Miniserver without internet access, or any certificate no public CA vouches for | only the public key, against `miniserver_cert_sha256`; issuer and expiry do not matter |
+| `pinned` | a certificate you uploaded in Loxone Config that no public CA vouches for | only the public key, against `miniserver_cert_sha256`; issuer and expiry do not matter |
 | `off` | a Generation 1 Miniserver without TLS | nothing - plain `ws://`/`http://` |
 | `auto` | configurations from before TLS; the default when the field is missing | `loxonecloud` on port 443, `off` on any other port, with a warning on every start |
 
@@ -617,12 +617,12 @@ certificate through `ca.loxonecloud.com`; without internet access it expires,
 and the relay refuses to connect and says so. The host running the relay needs a
 correct clock.
 
-**`pinned`.** For a Miniserver that cannot renew, pin its key instead. Read the
-fingerprint once, from a network you trust:
+**`pinned`.** For a certificate of your own that no public CA issued, pin its
+key. Take the fingerprint from the certificate file you uploaded in Loxone
+Config (the Miniserver's own certificate has to be the first one in it):
 
 ```bash
-openssl s_client -connect 192.168.X.X:443 </dev/null 2>/dev/null \
-  | openssl x509 -pubkey -noout \
+openssl x509 -in miniserver-cert.pem -pubkey -noout \
   | openssl pkey -pubin -outform der \
   | openssl dgst -sha256
 ```
@@ -630,6 +630,12 @@ openssl s_client -connect 192.168.X.X:443 </dev/null 2>/dev/null \
 and put the 64 hex digits into `miniserver_cert_sha256` (colons are fine). The
 pin holds as long as the Miniserver keeps its key; if it is ever given a new
 certificate, the relay refuses it until the fingerprint is updated.
+
+Do not read the fingerprint off the connection instead (`openssl s_client`),
+and least of all after the relay has refused a certificate: a pin trusts
+whatever key it names, without a chain or an expiry date behind it, so a
+fingerprint taken through someone sitting in between pins them for good. The
+file is the one source they cannot have touched.
 
 **`off` and `auto`.** Without TLS the login and the token stay encrypted
 (AES/RSA), but commands, values and the configuration file cross the network

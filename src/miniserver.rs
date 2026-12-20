@@ -383,18 +383,21 @@ fn explain_connect_error(error: &LoxError) -> String {
         return detail;
     };
     let lower = detail.to_ascii_lowercase();
+    // None of these may send anyone to read a fingerprint off this connection:
+    // whoever made it fail could be the one answering, and would then be pinned.
     let hint = if lower.contains("expired") || lower.contains("notvalidyet") {
         "the Miniserver's certificate is outside its validity period. It renews it through \
          ca.loxonecloud.com every few months, so check that the Miniserver reaches the \
-         internet and that this host's clock is right. A Miniserver kept offline can be \
-         pinned instead: 'miniserver_tls = \"pinned\"'"
+         internet and that this host's clock is right"
     } else if lower.contains("notvalidforname") || lower.contains("not valid for name") {
         "the certificate is not for the configured 'miniserver_serial' (or, with 'webpki', \
-         for the name in 'miniserver_ip') - check both"
+         for the name in 'miniserver_ip') - check both. If both are right, something other \
+         than this Miniserver is answering"
     } else if lower.contains("unknownissuer") || lower.contains("unknown issuer") {
-        "no public root vouches for the certificate. For one uploaded in Loxone Config, or a \
-         Miniserver that never had internet access, use 'miniserver_tls = \"pinned\"' with \
-         its fingerprint"
+        "no public root vouches for the certificate. If this connection worked before and \
+         nobody uploaded a certificate in Loxone Config, something other than the Miniserver \
+         may be answering - do not work around it. If you uploaded your own, use \
+         'miniserver_tls = \"pinned\"' with the fingerprint taken from that file, see the README"
     } else if lower.contains("applicationverificationfailure") {
         "the certificate's public key is not the one in 'miniserver_cert_sha256'"
     } else {
@@ -611,7 +614,7 @@ mod tests {
         let explain = |rustls: &str| explain_connect_error(&LoxError::Tls(rustls.to_owned()));
         let expired = explain("TLS handshake: invalid peer certificate: Expired");
         assert!(
-            expired.contains("clock") && expired.contains("pinned"),
+            expired.contains("clock") && !expired.contains("pinned"),
             "{expired}"
         );
         assert!(
@@ -620,7 +623,7 @@ mod tests {
         );
         assert!(
             explain("TLS handshake: invalid peer certificate: UnknownIssuer")
-                .contains("uploaded in Loxone Config")
+                .contains("from that file")
         );
         assert!(
             explain("TLS handshake: invalid peer certificate: ApplicationVerificationFailure")
