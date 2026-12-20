@@ -11,7 +11,7 @@
 //! and searches for. Getting them right is most of the job here.
 //!
 //! Note that a boolean and an integer are simply different variants, so
-//! `cache_size = true` is a mismatch by construction rather than by a check
+//! `ack_timeout = true` is a mismatch by construction rather than by a check
 //! somebody has to remember to write.
 
 use std::collections::BTreeSet;
@@ -99,12 +99,7 @@ impl CfgValue {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        CfgValue::List(
-            items
-                .into_iter()
-                .map(|s| CfgValue::Str(s.into()))
-                .collect(),
-        )
+        CfgValue::List(items.into_iter().map(|s| CfgValue::Str(s.into())).collect())
     }
 
     pub(crate) fn from_set(items: &BTreeSet<String>) -> Self {
@@ -161,7 +156,7 @@ impl From<toml::Value> for CfgValue {
 /// Parse a TOML document into ordered values.
 ///
 /// Order matters twice over: unusable values are reported in file order, and a
-/// reader given `[general] 'cache_size' cannot be negative` should be able to
+/// reader given `[broker] 'ack_timeout' must be between 1 and 300` should be able to
 /// walk down their file and find it.
 pub(crate) fn parse_toml(text: &str) -> Result<Vec<(String, CfgValue)>, toml::de::Error> {
     let value: toml::Value = toml::from_str(text)?;

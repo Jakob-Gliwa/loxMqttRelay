@@ -1,5 +1,4 @@
 [general] 'log_level' must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL, got 'x'
-[general] 'cache_size' expects int, got str
 [broker] 'port' expects int, got str
 [broker] 'ack_timeout' expects int, got str
 [miniserver] 'miniserver_port' expects int, got str

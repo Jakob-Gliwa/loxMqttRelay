@@ -25,8 +25,7 @@ use crate::config::{AppConfig, ConfigStore};
 
 /// What to do with a collection-valued field.
 ///
-/// Scalar fields ignore this - `set`, `add` and `remove` all just assign, which
-/// is what `_apply_field` did.
+/// Scalar fields ignore this - `set`, `add` and `remove` all just assign.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ListMode {
     Set,
@@ -67,7 +66,8 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// `dict.fromkeys(current + incoming)`: dedupe, keep first-seen order.
+/// The current entries followed by the incoming ones, de-duplicated with the
+/// first-seen order kept.
 ///
 /// Note it dedupes the *existing* entries too, not only the incoming ones. A
 /// file that already listed a topic twice comes back with it once, which is what
@@ -95,7 +95,11 @@ fn merge_list(current: &[String], incoming: Vec<String>, mode: ListMode) -> Vec<
     }
 }
 
-fn merge_set(current: &BTreeSet<String>, incoming: Vec<String>, mode: ListMode) -> BTreeSet<String> {
+fn merge_set(
+    current: &BTreeSet<String>,
+    incoming: Vec<String>,
+    mode: ListMode,
+) -> BTreeSet<String> {
     match mode {
         ListMode::Set => incoming.into_iter().collect(),
         ListMode::Add => current.iter().cloned().chain(incoming).collect(),
@@ -187,6 +191,12 @@ impl ConfigStore {
 fn reject_unusable(updates: &[(String, CfgValue)]) -> Result<(), ConfigError> {
     let mut problems: Vec<String> = Vec::new();
     for (name, value) in updates {
+        // Ignored rather than refused, so a sender written for an older release
+        // keeps working; `apply` skips it like any name without a field.
+        if let Some(why) = super::schema::retired(name) {
+            log::warn!("'{name}' no longer exists and is ignored: {why}");
+            continue;
+        }
         let Some(spec) = field(name) else {
             problems.push(format!("Unknown configuration field: {name}"));
             continue;

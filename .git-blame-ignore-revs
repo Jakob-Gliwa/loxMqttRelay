@@ -1,0 +1,6 @@
+# Commits git blame should look through: formatting only, no change in
+# behaviour. GitHub reads this file by itself; locally, once per clone:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# Run cargo fmt over the tree
+1857fbeff25f0dfffbc778bb3b845a22b60e421b

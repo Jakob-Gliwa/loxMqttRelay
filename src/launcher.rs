@@ -49,7 +49,7 @@ fn choose() -> &'static str {
 
     // x86-64-v3 is AVX2 + FMA + BMI1/2 + LZCNT + MOVBE. AVX2 is the one that
     // arrived with the others on every CPU that has it, so it stands for the
-    // set - which is what `utils.has_avx2` did too, by reading /proc/cpuinfo.
+    // set.
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2")

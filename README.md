@@ -6,22 +6,22 @@
 [![Static Badge](https://img.shields.io/badge/get_it-on_Docker_Hub-blue)](https://hub.docker.com/r/acidcliff/loxmqttrelay)
 
 This MQTT Relay enables seamless communication between your MQTT devices/services and Loxone Miniserver.
-It is heavily insipred and based upon the extraordinary work of [Loxberry](https://github.com/mschlenstedt/Loxberry) - especially the MQTT Gateway.
+It is heavily inspired and based upon the extraordinary work of [Loxberry](https://github.com/mschlenstedt/Loxberry) - especially the MQTT Gateway.
 
-The MQTT has been created with several goals in mind:
+The MQTT Relay has been created with several goals in mind:
 - Follow best practices established by the Loxberry community
-- Providing isolated MQTT bridging capabilites for scenarios, where a full Loxberry installation is not necessary
+- Providing isolated MQTT bridging capabilities for scenarios, where a full Loxberry installation is not necessary
 - Enabling provisioning over Docker
 - Optimizing for low power scenarios
 
-To achieve these goals the MQTT Relay for Loxone uses more opionionted and minimalist approach:
+To achieve these goals the MQTT Relay for Loxone uses more opinionated and minimalist approach:
 1. Inbound communication with the MQTT Relay is done exclusively via UDP, with a reduced featureset compared to Loxberry
 2. Outbound communication with the Miniserver is done exclusively via Websocket (no UDP capability)
-3. Interaction with the MQTT Relay is done primarily via MQTT, configuration is done exclusively via the `config.toml` file, but no integrated functionality like MQTT-Finder, Incoming Message Overview 
-4. Except for boolean mapping and JSON flatteining, no transformers
+3. Interaction with the MQTT Relay is done primarily via MQTT, and configuration is done exclusively via the `config.toml` file. There is no integrated functionality like the MQTT Finder or the Incoming Message Overview
+4. Except for boolean mapping and JSON flattening, no transformers
 5. No provisioning of an integrated packaged MQTT broker
 
-The general mindset is to use MQTT Relay for Loxone in conjunctin with other tools:
+The general mindset is to use MQTT Relay for Loxone in conjunction with other tools:
 - Using MQTT Monitoring tools like MQTT Explorer to find MQTT-Topics and get information about the processed and forwarded topics from the MQTT Relay
 - Using middleware like Node-Red, Homeassistant for transformation of topics
 - Using an external MQTT Broker of your choice
@@ -46,9 +46,9 @@ docker run -d \
   -v $(pwd)/config:/app/config \
   -p 11884:11884/udp \
   acidcliff/loxmqttrelay:latest
-
-Optionally set -e LOG_LEVEL=DEBUG for more detailed logging
 ```
+
+Optionally add `-e LOG_LEVEL=DEBUG` for more detailed logging.
 
 ### Image tags
 
@@ -70,43 +70,48 @@ Pin a version tag if an update should be a decision rather than a restart -
 `latest` moves under you the next time the container is recreated.
 
 ### Local installation
-```bash
-  1. Clone the repository:
-    ```bash
-    git clone https://github.com/Jakob-Gliwa/loxMqttRelay.git
-    cd loxmqttrelay
-    ```
 
-  2. Copy the default configuration:
-    ```bash
-    cp config/default_config.toml config/config.toml
-    ```
+1. Clone the repository:
 
-  3. Edit config/config.toml with your settings:
-    ```toml
-    [broker]
-    host = "your-mqtt-broker"
-    port = 1883
-    
-    [miniserver]
-    miniserver_ip = "your-miniserver-ip"
-    miniserver_user = "your-user"
-    miniserver_pass = "your-password"
-    ```
+   ```bash
+   git clone https://github.com/Jakob-Gliwa/loxMqttRelay.git
+   cd loxMqttRelay
+   ```
 
-  4. Build and run:
-    ```bash
-    cargo build --release --bin loxmqttrelay-relay
-    ./target/release/loxmqttrelay-relay --config config/config.toml
-    ```
+2. Copy the default configuration:
 
-    The relay is a single static binary with no runtime dependencies. A Rust
-    toolchain is all that is needed to build it; there is nothing to install
-    afterwards.
+   ```bash
+   cp config/default_config.toml config/config.toml
+   ```
 
-    `--config` defaults to `config/config.toml`, and `--log-level` overrides the
-    level in the file. `LOG_LEVEL` in the environment sits between the two.
-```
+3. Edit `config/config.toml` with your settings:
+
+   ```toml
+   [broker]
+   host = "your-mqtt-broker"
+   port = 1883
+
+   [miniserver]
+   miniserver_ip = "your-miniserver-ip"
+   miniserver_user = "your-user"
+   miniserver_pass = "your-password"
+   ```
+
+4. Build and run:
+
+   ```bash
+   cargo build --release --bin loxmqttrelay-relay
+   ./target/release/loxmqttrelay-relay --config config/config.toml
+   ```
+
+The relay is a single static binary with no runtime dependencies. A Rust
+toolchain is all that is needed to build it; there is nothing to install
+afterwards.
+
+`--config` (or the `CONFIG_PATH` environment variable) defaults to
+`config/config.toml`, and `--log-level` overrides the level in the file.
+`LOG_LEVEL` in the environment sits between the two.
+
 ## Architecture
 
 #### MQTT Subscribe
@@ -119,8 +124,8 @@ graph LR
 ```mermaid
 graph LR
     Relay[MQTT Relay] --> |MQTT| MQTT[MQTT Broker]
-    UPD[UDP Client] --> |UDP Message| Relay[MQTT Relay]
-    Loxone[Loxone Miniserver] -->|UDP Message| UPD[UDP Client]
+    UDP[UDP Client] --> |UDP Message| Relay[MQTT Relay]
+    Loxone[Loxone Miniserver] -->|UDP Message| UDP[UDP Client]
 ```
 
 #### Where the work happens
@@ -159,7 +164,6 @@ the Miniserver's configuration.
 - Live configuration updates via MQTT
 - Automatic synchronization of whitelisted topics using the Miniserver configuration
 - Robust XML scanning that salvages what it can from malformed Loxone configurations
-- Topic monitoring and processing feedback
 - Configuration via `config.toml`
 
 ## UDP Communication
@@ -199,6 +203,8 @@ If no address can be resolved at all, the filter has nothing to compare against 
 
 Docker bridge networking usually preserves the sender address, so the filter works as expected. If datagrams instead arrive from the container gateway (for example `172.17.0.1` with Docker's userland proxy or Docker Desktop), the real sender is hidden by Docker and cannot be checked. Those datagrams are accepted and a warning is logged once - restrict the UDP port on the host firewall or run the container with `network_mode: host` in that case.
 
+A datagram may not publish to the relay's own topics - its control topics (`{base_topic}config/set` and the rest), `{base_topic}config/response` and `{base_topic}status` - nor to a topic with an MQTT wildcard (`+`, `#`) in it. Those datagrams are dropped and logged: the relay publishes with its own broker credentials, so a datagram on `config/set` would otherwise be a configuration change that bypasses your broker ACLs.
+
 Since anything that can publish to MQTT can control connected devices, restrict the UDP port on your firewall and use broker ACLs (for example in Mosquitto) as a second layer.
 
 ## Basic Setup
@@ -219,8 +225,9 @@ loxmqttrelay-relay
 ```
 
 The configuration file defaults to `config/config.toml`; `--config` points it
-elsewhere. The logging level comes from `--log-level`, then the `LOG_LEVEL`
-environment variable, then `general.log_level` in the file:
+elsewhere, and so does the `CONFIG_PATH` environment variable (the flag wins if
+both are given). The logging level comes from `--log-level`, then the
+`LOG_LEVEL` environment variable, then `general.log_level` in the file:
 ```bash
 loxmqttrelay-relay --config /etc/loxmqttrelay.toml --log-level INFO
 ```
@@ -240,7 +247,7 @@ docker run -d \
   -v /path/to/your/config:/app/config \
   -e LOG_LEVEL=INFO \
   -p 11884:11884/udp \
-  mqttrelay
+  acidcliff/loxmqttrelay:latest
 ```
 
 ### Configuration
@@ -258,7 +265,9 @@ docker run -d \
 
 - **Logging Level**: Control the verbosity of logging:
   - Set `LOG_LEVEL` to one of: DEBUG, INFO, WARNING, ERROR, CRITICAL
-  - Default is INFO if not specified
+  - The image sets `LOG_LEVEL=INFO` itself, so INFO applies if you pass nothing,
+    and `general.log_level` in `config.toml` is ignored unless `LOG_LEVEL` is
+    unset or overridden (see [Logging Configuration](#logging-configuration))
   - Example: `-e LOG_LEVEL=DEBUG` for detailed logging
 
 - **Ports**:
@@ -267,7 +276,6 @@ docker run -d \
 ### Example docker-compose.yml
 
 ```yaml
-version: '3'
 services:
   mqttrelay:
     image: acidcliff/loxmqttrelay:latest
@@ -341,10 +349,15 @@ The logging level can be set in three ways, with the following priority (highest
    loxmqttrelay-relay --log-level DEBUG
    ```
 
-2. Environment variable (when using Docker):
+2. Environment variable `LOG_LEVEL`:
    ```bash
    docker run -e LOG_LEVEL=DEBUG ...
    ```
+   The Docker image sets `LOG_LEVEL=INFO` (an `ENV` in the Dockerfile). Because the
+   environment variable outranks the file, `general.log_level` in `config.toml`
+   only applies in Docker if `LOG_LEVEL` is unset in the container, which the
+   stock image never does. Pass the level you want as `-e LOG_LEVEL=...`
+   instead.
 
 3. Configuration file (config.toml):
    ```toml
@@ -359,24 +372,29 @@ Available log levels: DEBUG, INFO, WARNING, ERROR, CRITICAL
 - ERROR: Error messages for serious problems
 - CRITICAL: Critical issues that may prevent operation
 
-An invalid level in the config file is refused at startup. On the command line
-or in `LOG_LEVEL` it falls back to INFO with a warning rather than to DEBUG,
-which is the one level that also logs message payloads.
+An invalid level in the config file is refused at startup, and so is an invalid
+`--log-level` (the command line parser rejects it). Only an invalid `LOG_LEVEL`
+falls back to INFO, with a warning, rather than to DEBUG, which is the one level
+that also logs message payloads.
 
 `RUST_LOG` still overrides all of it, per module, if you want to turn a single
-part of the relay up without the rest.
-Set `RUST_LOG` if you want to override it there on its own (for example
-`RUST_LOG=loxmqttrelay::udp=debug`); it takes precedence over `LOG_LEVEL`.
+part of the relay up without the rest (for example
+`RUST_LOG=loxmqttrelay::udp=debug`).
 
 ### MQTT Broker Settings
 ```toml
 [broker]
 host = "test.mosquitto.org"
 port = 1884
-user = ""  # null becomes empty string in TOML
-password = ""  # null becomes empty string in TOML
+user = ""
+password = ""
 client_id = "loxmqttrelay"
 ack_timeout = 5
+tls = false
+tls_ca_file = ""
+tls_server_name = ""
+tls_client_cert = ""
+tls_client_key = ""
 ```
 
 `client_id` is used as a prefix; the relay appends a random suffix so that
@@ -389,6 +407,34 @@ brokers, NanoMQ among them, answer slowly right after a connect. Messages then
 already flow while the acknowledgement is still missing, and the relay keeps
 retrying the subscription. A larger value, e.g. `30`, gives such a broker the
 time it needs.
+
+#### TLS
+
+Without `tls = true` the connection to the broker is plaintext, and that includes
+`user` and `password`. To encrypt it, switch TLS on and point `port` at the
+broker's TLS listener, usually 8883:
+
+```toml
+[broker]
+host = "broker.lan"
+port = 8883
+tls = true
+```
+
+The broker certificate is then checked against the system's root
+certificates, which the image ships. For a broker with a self-signed or
+private-CA certificate, mount the CA and name it:
+
+| Setting | Purpose |
+|---|---|
+| `tls_ca_file` | PEM file with the CA(s) to trust instead of the system roots, e.g. `/app/config/ca.pem` |
+| `tls_server_name` | The name to check the certificate against when `host` is an address the certificate does not name, usually a bare IP |
+| `tls_client_cert`, `tls_client_key` | PEM certificate chain and private key, for a broker that asks for a client certificate (both or neither) |
+
+The files are read on every connect, so a renewed certificate is picked up at
+the next reconnect. A `tls_*` setting with `tls = false` stops the relay from
+starting instead of being ignored: whoever set it meant the connection to be
+encrypted. None of these settings can be changed over MQTT.
 
 #### MQTT Protocol Version
 
@@ -438,9 +484,13 @@ Topics and payloads in these lines come from outside, so control characters are
 escaped and long values are cut at 256 bytes with the original length appended.
 A payload cannot forge a log line of its own.
 
-Reconnects are intentionally simple: a fixed 15 second retry, plus one immediate
-attempt when a working session drops, and a 5 minute interval once the broker
-has refused authentication ten times in a row. After every reconnect the relay
+Reconnects back off quickly and stay short: the first retry comes within a
+second, each failure in a row doubles the wait up to 15 seconds (with jitter,
+so several clients do not redial in lockstep), and a session that had been up
+for 15 seconds or more is redialled within a second when it drops. Once the
+broker has refused the login ten times in a row the relay waits 5 minutes
+between attempts, so wrong credentials do not hit an account lockout every few
+seconds. After every reconnect the relay
 resubscribes and publishes `<base_topic>status`: `Connected` when every filter
 was granted, `Degraded` when any was not. A `SUBSCRIBE` that does not reach the
 broker at all is retried on the spot, backing off from 2 to 60 seconds, because
@@ -468,13 +518,13 @@ subscription_filters = ["^device/.*/(debug|internal)$"]
 topic_whitelist = []
 do_not_forward = []
 ```
-Subscriptions define to which topics the MQTT Relay will subscribe. Subscriptions follow the MQTT subcrition syntax.
+Subscriptions define to which topics the MQTT Relay will subscribe. Subscriptions follow the MQTT subscription syntax.
 Subscription filters drop matching topics from further processing - a topic that
 matches is not looked at again. They are regular expressions, matched by the
 Rust regex engine, which does not support lookahead or backreferences. A pattern
 that does not compile stops the relay at startup rather than being skipped, so a
 typo cannot quietly let through what it was meant to hold back.
-If you just wish to stop topics from being sent to the miniserver use the doNotForward-Option
+If you just wish to stop topics from being sent to the miniserver use the `do_not_forward` option
 
 #### Topic Normalization
 When forwarding topics to Loxone, the MQTT Relay automatically normalizes topic names:
@@ -488,8 +538,16 @@ For example:
 
 This ensures compatibility with Loxone's naming restrictions while maintaining topic readability.
 
+Values are not rewritten, so a value containing `/` is **not** forwarded: the
+Miniserver command is `jdev/sps/io/{input}/{value}`, and a slash in the value
+would add path segments that turn it into a different command. Such a value is
+dropped with an error in the log; the other values of the same message are still
+sent. The one exception is a binary payload, which is forwarded as
+`[base64:...]` - Base64 uses `/` as a digit, and that wrapper cannot spell a
+command.
+
 #### Topic Whitelist
-Alternatively to (or in combination with subscription filters) a topic whitelist can be defined. Only topics contained in the whitelist will be forwarded to the Miniserver. The topic whitelist is applied to the processed topics (so with boolean mapping and json flatteining applied if so selected) and with the normalization to send it to the Miniserver (so "device/status" becomes "device_status"):
+Alternatively to (or in combination with subscription filters) a topic whitelist can be defined. Only topics contained in the whitelist will be forwarded to the Miniserver. The topic whitelist is applied to the processed topics (so with boolean mapping and json flattening applied if so selected) and with the normalization to send it to the Miniserver (so "device/status" becomes "device_status"):
 ```toml
 [topics]
 topic_whitelist = ["device_status","sensor_data"]
@@ -515,8 +573,8 @@ an error naming the offending expression instead of being silently skipped.
 ### Data Processing Options
 ```toml
 [processing]
-expand_json = false // Expand JSON payloads into individual values
-convert_booleans = false // Map boolean-like strings to 1 / 0
+expand_json = false        # Expand JSON payloads into individual values
+convert_booleans = false   # Map boolean-like strings to 1 / 0
 ```
 
 With `convert_booleans = true`, values such as `true`, `yes`, `on`, `enabled`,
@@ -538,17 +596,109 @@ connection. There is no second path - the plain HTTP option has been removed.
 ```toml
 [miniserver]
 miniserver_ip = "192.168.X.X"
-miniserver_port = 80
+miniserver_port = 443
+miniserver_tls = "loxonecloud"
+miniserver_serial = ""          # learned on the first connection, then enforced
+miniserver_cert_sha256 = ""     # the pin for "pinned"; otherwise written by the relay
 miniserver_user = "your-user"
 miniserver_pass = "your-password"
 ```
 
-`miniserver_port` is the port of the websocket handshake as well; `443` switches
-it to a secure connection. Because a Miniserver reached by IP presents a
-CloudDNS certificate whose name never matches the address dialled, that case
-pins the certificate on first use instead of validating it against the public
-root store. The connection is opened during startup, and its loss is what
-triggers the
+`miniserver_tls` decides how the connection is secured:
+
+| mode | for | what is checked |
+|---|---|---|
+| `loxonecloud` | a Generation 2 Miniserver reached by IP - the usual case | the public chain, and the name `*.<serial>.dyndns.loxonecloud.com` against `miniserver_serial` |
+| `loxonecloud-offline` | a Generation 2 Miniserver kept without internet access | as `loxonecloud`, and an expired certificate passes with the one key in `miniserver_cert_sha256` |
+| `webpki` | a certificate uploaded in Loxone Config that a public CA issued | the public chain, and the name against `miniserver_ip`, which then has to be that name |
+| `pinned` | a certificate you uploaded in Loxone Config that no public CA vouches for | only the public key, against `miniserver_cert_sha256`; issuer and expiry do not matter |
+| `off` | a Generation 1 Miniserver without TLS | nothing - plain `ws://`/`http://` |
+| `auto` | configurations from before TLS; the default when the field is missing | `loxonecloud`, always on port 443; another `miniserver_port` is ignored with a warning |
+
+**`loxonecloud`.** A Miniserver presents a public Let's Encrypt certificate for
+`*.<serial>.dyndns.loxonecloud.com`, so the relay checks the chain against the
+public roots and the name against the Miniserver's **serial number** rather
+than the address it dialled. That survives the renewal every few months, and no
+certificate other than the one issued for that Miniserver passes. Leave
+`miniserver_serial` empty and it is learned on the first connection and written
+to `config.toml` at once, with a warning in the log that names it - compare it
+with the serial on the device or in Loxone Config. Until then the relay accepts
+any valid Loxone Cloud certificate, so on an untrusted network enter it
+yourself (twelve hex digits; `:` and `-` are ignored). The Miniserver renews its
+certificate through `ca.loxonecloud.com`; without internet access it expires,
+and the relay refuses to connect and says so. The host running the relay needs a
+correct clock.
+
+Each time a certificate passes, the relay writes the fingerprint of its key to
+`miniserver_cert_sha256`. Nothing checks against it while the certificate is
+valid; it is there for the day it is not.
+
+**`loxonecloud-offline`.** A Miniserver without internet access cannot renew,
+so after at most 90 days its certificate is expired for good. This mode checks
+everything `loxonecloud` does and then accepts the expired certificate anyway -
+but only if its key is the one in `miniserver_cert_sha256`, the key of the last
+certificate that passed in full. An expired certificate with any other key is
+refused, and each acceptance is logged as a warning.
+
+If the relay never saw the certificate while it was valid, the field is empty.
+Then the first expired certificate with the right chain and serial is accepted
+once and its key written down; from there on only that key passes. That first
+contact needs `miniserver_serial`, from the device or Loxone Config: without a
+serial or a key on file the mode refuses to start, since the first expired
+certificate of any Loxone Miniserver would otherwise be taken.
+
+What this gives up is the expiry date: a key that was copied off the Miniserver
+stays good for as long as this mode is set. Use it only for a Miniserver that is
+offline on purpose, and go back to `loxonecloud` when it is not. If the relay
+refuses an expired certificate in this mode, the key is not the one on file -
+which is what an attack looks like. Clear `miniserver_cert_sha256` only if you
+know why the key changed, for instance after the Miniserver was replaced or
+reset.
+
+**`pinned`.** For a certificate of your own that no public CA issued, pin its
+key. Take the fingerprint from the certificate file you uploaded in Loxone
+Config (the Miniserver's own certificate has to be the first one in it):
+
+```bash
+openssl x509 -in miniserver-cert.pem -pubkey -noout \
+  | openssl pkey -pubin -outform der \
+  | openssl dgst -sha256
+```
+
+and put the 64 hex digits into `miniserver_cert_sha256` (colons are fine). The
+pin holds as long as the Miniserver keeps its key; if it is ever given a new
+certificate, the relay refuses it until the fingerprint is updated.
+
+Do not read the fingerprint off the connection instead (`openssl s_client`),
+and least of all after the relay has refused a certificate: a pin trusts
+whatever key it names, without a chain or an expiry date behind it, so a
+fingerprint taken through someone sitting in between pins them for good. The
+file is the one source they cannot have touched.
+
+**`off`.** Without TLS nothing proves that the Miniserver is the one
+answering. Commands, values and the configuration file cross the network
+readable, and the login is no safer: it is encrypted with an RSA key the
+Miniserver sends, and someone who can redirect the traffic (ARP or DNS spoofing
+on the LAN) sends their own instead, decrypts the login, passes it on and keeps
+a token that is valid for weeks. Use `off` only for a Generation 1 Miniserver,
+which has no TLS, and only on a network you trust.
+
+**`auto`.** The default when `miniserver_tls` is missing, so it is what every
+configuration from before TLS runs on. It always connects with `loxonecloud`
+on port 443 and ignores `miniserver_port`, with a warning when that says
+something else - such a file usually says 80, which used to mean plain http.
+It never falls back to http: if 443 does not answer, the relay stops and says
+which mode to set, because a fallback would let anyone who can block 443 force
+plain http. A Generation 1 Miniserver needs `miniserver_tls = "off"` with its
+port; a Miniserver serving TLS on another port needs an explicit mode such as
+`loxonecloud`, which uses `miniserver_port` as given.
+
+Settings that contradict each other - `pinned` without a fingerprint,
+`loxonecloud-offline` without a serial or key, a fingerprint under `webpki` or
+`off`, a TLS mode on port 80 - stop the relay at
+startup with what to change.
+
+The connection is opened during startup, and its loss is what triggers the
 [whitelist resync](#automatic-resync-after-a-miniserver-restart).
 
 The connection provides:
@@ -556,7 +706,7 @@ The connection provides:
 - Token-based authentication, with the token refreshed before it expires
 - Automatic reconnection, retried for as long as it takes
 - A keepalive, so a dead connection is noticed without traffic
-- Support for both ws:// and wss:// (secure websocket) connections
+- TLS, verified against the Miniserver's serial (or a pinned key); plain ws:// for Miniservers without it
 
 What it does not provide is a confirmation per value. A command is written to
 the socket and that is the end of it - the Miniserver does not answer it, and
@@ -566,9 +716,16 @@ message are dropped and logged, naming how many were lost and which topic they
 came from. Reconnecting is the client's own business and does not cost a
 handshake per message. See [Delivery Guarantees](#delivery-guarantees).
 
-The one thing the relay still fetches over plain HTTP is the Miniserver's own
-configuration file, for the [whitelist sync](#automatic-configuration-sync) -
-those endpoints are not served over the websocket.
+The Miniserver's own configuration file, for the
+[whitelist sync](#automatic-configuration-sync), comes over HTTP because those
+endpoints are not served over the websocket. The request rides on the websocket
+session all the same: it uses the session's TLS settings and serial check,
+and is authenticated with a one-time hash of the session token, so the password
+never crosses the network and nothing read off the wire can be replayed.
+
+The relay appears in the Miniserver's token list as `loxmqttrelay`. Its client
+UUID is derived per installation rather than shared with every other
+installation, so each installation holds a token of its own.
 
 #### UDP Communication
 ```toml
@@ -586,7 +743,7 @@ datagram is parsed and turned into an MQTT publish entirely on the hot path.
 
 ## Dynamic Configuration Updates
 
-You can update the relays's configuration on the fly using MQTT messages. All topics are prefixed with your configured `base_topic`.
+You can update the relay's configuration on the fly using MQTT messages. All topics are prefixed with your configured `base_topic`, which ends in `/` (for example `myrelay/`), so the set topic is `myrelay/config/set`.
 
 ### What can be changed remotely
 
@@ -594,94 +751,141 @@ An update is applied in full or not at all. Every field is checked before
 anything is written, and a rejected update is logged and leaves both the running
 configuration and `config.toml` untouched - no restart is triggered either.
 
-Two things are refused:
+Three things are refused:
 
-- **Wrong types.** `{"cache_size": "many"}` is rejected instead of being written
-  to the file. Since an update restarts the relay, an unusable value would
-  otherwise leave it unable to start.
-- **Endpoints and credentials.** `host`, `port`, `user`, `password`,
-  `miniserver_ip`, `miniserver_port`, `miniserver_user` and `miniserver_pass`
-  cannot be set over MQTT. Their values are valid, so no type check would catch
+- **Wrong types and out-of-range values.** `{"ack_timeout": "many"}` is rejected
+  instead of being written to the file, and so is an `ack_timeout` above 300.
+  Since an update restarts the relay, an unusable value would otherwise leave it
+  unable to start.
+- **Endpoints and credentials.** `host`, `port`, `user`, `password`, the
+  broker TLS settings (`tls` and `tls_*`), `miniserver_ip`, `miniserver_port`,
+  `miniserver_tls`, `miniserver_serial`, `miniserver_cert_sha256`,
+  `miniserver_user` and `miniserver_pass` cannot be set over MQTT. Their values are valid, so no type check would catch
   them - but pointing the relay at another host would make it authenticate
   there with your Miniserver credentials. Change these in `config.toml` and
   restart.
+- **Access control.** `topic_whitelist`, `sync_with_miniserver`,
+  `udp_source_filter_enabled` and `udp_allowed_sources` decide who may reach
+  your Miniserver at all. Loosening them over MQTT would let anyone who can
+  publish to the control topic widen their own access to every input the
+  Miniserver user can reach, so they are changed in `config.toml` only.
 
-Everything else - subscriptions, filters, whitelist, `do_not_forward` and the
-processing options - can be changed remotely. Note that anyone able to publish
-to `{base_topic}config/#` can do so, so restrict that prefix in your broker ACL
+Everything else - subscriptions, `subscription_filters`, `do_not_forward` and
+the processing options - can be changed remotely. The filters can only narrow
+what the whitelist already allows. Note that anyone able to publish to
+`{base_topic}config/#` can do so, so restrict that prefix in your broker ACL
 separately from your data topics.
+
+Control messages must be sent **without** the retain flag. A retained command
+would run again on every start - a retained `config/restart` would restart the
+relay forever - so the relay ignores retained messages on its control topics
+and logs a warning instead.
 
 ### List Management
 
 #### Set Complete Lists
-Topic: `config/set`
+Topic: `{base_topic}config/set`
 
-Set will ceompletely overwrite the current settings with the given keys.
+Set will completely overwrite the current settings with the given keys.
 
 ```json
 {
     "subscriptions": ["new/topic1", "new/topic2"],
-    "topic_whitelist": ["new_whitelist_topic"]
+    "do_not_forward": [".*/debug$"]
 }
 ```
 
 #### Add to Lists
-Topic: `config/add`
+Topic: `{base_topic}config/add`
 
 Add is just available for lists and will add the given elements to the list of the given keys.
 
 ```json
 {
-    "subscriptions": ["additional/topic"],
-    "topic_whitelist": ["new_allowed_topic"]
+    "subscriptions": ["additional/topic"]
 }
 ```
 
 #### Remove from Lists
-Topic: `config/remove`
+Topic: `{base_topic}config/remove`
 
 Remove is just available for lists and will remove the given elements to the list of the given keys.
 
 ```json
 {
-    "subscriptions": ["topic/to/remove"],
-    "topic_whitelist": ["topic_to_unallow"]
+    "subscriptions": ["topic/to/remove"]
 }
 ```
 
 ### Get Current Configuration
-Topic: `config/get`
+Topic: `{base_topic}config/get`
 
-Publish any message to this topic to receive the current configuration. The relay will respond on `config/response` with the current configuration in JSON format. Note that sensitive information (login credentials) will be removed from the response.
+Publish any message to this topic to receive the current configuration. The relay will respond on `{base_topic}config/response` with the current configuration in JSON format. Note that sensitive information (login credentials) will be removed from the response.
 
-Example response on `config/response`:
+Example response on `{base_topic}config/response`:
 ```json
 {
+    "general": {
+        "log_level": "INFO",
+        "base_topic": "myrelay/"
+    },
     "broker": {
         "host": "192.168.X.X",
-        "port": 1883
+        "port": 1883,
+        "client_id": "loxmqttrelay",
+        "ack_timeout": 5,
+        "tls": false,
+        "tls_ca_file": null,
+        "tls_server_name": null,
+        "tls_client_cert": null,
+        "tls_client_key": null
     },
-    "base_topic": "mqttrelay/",
-    "subscriptions": ["device/#", "sensor/#"],
-    "topic_whitelist": ["device_status", "sensor_data"],
-    "expand_json": true,
-    "convert_booleans": true,
-    "udpinport": 11884,
-    "miniserver_ip": "192.168.X.X"
+    "miniserver": {
+        "miniserver_ip": "192.168.X.X",
+        "miniserver_port": 443,
+        "miniserver_tls": "loxonecloud",
+        "miniserver_serial": null,
+        "miniserver_cert_sha256": null,
+        "sync_with_miniserver": true
+    },
+    "topics": {
+        "subscriptions": ["device/#", "sensor/#"],
+        "subscription_filters": [],
+        "topic_whitelist": ["device_status", "sensor_data"],
+        "do_not_forward": []
+    },
+    "processing": {
+        "expand_json": true,
+        "convert_booleans": true
+    },
+    "udp": {
+        "udp_in_port": 11884,
+        "udp_source_filter_enabled": true,
+        "udp_allowed_sources": []
+    }
 }
 ```
 
+The relay publishes it as one compact line; it is shown indented here. The
+broker `user` and `password` and the `miniserver_user` and `miniserver_pass` are
+left out of it entirely.
+
 ### Control Commands
 
-- `{base_topic}/config/update`: Reload configuration from file
-- `{base_topic}/config/restart`: Restart the MQTT Relay application
+All control topics are plain topics under `base_topic`, without a retain flag:
+
+- `{base_topic}config/get`: Publish the current configuration (credentials removed) on `{base_topic}config/response`
+- `{base_topic}config/set`, `{base_topic}config/add`, `{base_topic}config/remove`: Change the configuration as described above; each applies the update and restarts the relay
+- `{base_topic}config/update`: Reload configuration from file (restarts the relay)
+- `{base_topic}config/restart`: Restart the MQTT Relay application
+- `{base_topic}miniserverevent/startup`: Trigger a whitelist resync (see [Trigger Manual Sync](#trigger-manual-sync))
 
 ## Miniserver Integration
 
 ### Automatic Configuration Sync
 
 Enable automatic synchronization with your Miniserver's configuration:
-```json
+```toml
 [miniserver]
 sync_with_miniserver = true
 ```
@@ -692,7 +896,7 @@ When enabled, the relay will:
 - Treat that whitelist as mandatory: an empty list forwards nothing
 - Resync when Miniserver configuration changes
 
-Caution: This function will assume that every Virtual Input is a possible target for forwarding mqtt messaages.
+Caution: This function will assume that every Virtual Input is a possible target for forwarding mqtt messages.
 
 ### Automatic Resync After a Miniserver Restart
 
@@ -702,11 +906,11 @@ Only a reconnect does this. The first connect does not, because startup already 
 
 ### Trigger Manual Sync
 
-Configure your Miniserver to publish any message to `{base_topic}/miniserverevent/startup` on startup to trigger an automatic resync with the Miniserver configuration.
+Configure your Miniserver to publish any message to `{base_topic}miniserverevent/startup` on startup to trigger an automatic resync with the Miniserver configuration.
 
 ## Testing Setup
 
-The relay is Rust and so are its tests - 234 of them, all in-module.
+The relay is Rust and so are its tests, all in-module.
 
 ```bash
 cargo nextest run
@@ -733,7 +937,7 @@ nothing.
 
 ### The configuration file, specified by example
 
-`golden/config/` is the specification for `src/config`: 40 documents and 41
+`golden/config/` is the specification for `src/config`: a set of documents and
 control-topic updates, each paired with exactly what the relay does with it -
 every validation message in file order, the file that gets written, and the
 exact bytes of a `config/get` response. `src/config/tests.rs` asserts all of it.
@@ -745,11 +949,12 @@ add a case.
 
 ### Real Miniserver output
 
-Two tests read an actual Miniserver configuration off the machine they run on
-and skip when it is not there - `config/sps0.LoxCC` is gitignored, because it
-names somebody's rooms and devices. Drop any `sps_*.zip` or `*.LoxCC` into
-`fixtures/` and they are picked up too; an older firmware's zip is the only way
-to get a real archive in front of the zip reader.
+One test reads an actual Miniserver configuration off the machine it runs on
+and skips when it is not there - `config/sps0.LoxCC` is gitignored, because it
+names somebody's rooms and devices. It unpacks the file with loxwebsocket's
+`config::unpack_config`, the same function the sync uses, and checks the input
+names come out of it. The container formats themselves are tested in
+loxwebsocket.
 
 ## Releasing
 
@@ -794,27 +999,6 @@ before any of that runs, a failing gate turns the release back into a draft.
 - The relay automatically restarts after configuration changes to apply new settings
 - Regular backups of your configuration file are recommended
 - Test configuration changes in a development environment first
-- Topic monitoring can increase MQTT traffic, enable only when needed
-- Live configuration updates via MQTT
-- Automatic synchronization of whitelisted topics using the Miniserver configuration
-- Topic monitoring and processing feedback
-
-## UDP Communication
-
-The Relay accepts UDP messages on the configured port (default: 11884). Messages should be space-separated in one of these formats:
-
-```
-publish topic message    # Explicitly publish a message
-retain topic message    # Publish a retained message
-topic message          # Defaults to publish
-```
-
-Examples:
-```
-publish home/livingroom/light on
-retain home/temperature 22.5
-home/kitchen/light off    # Will be published without retain
-```
 
 ## UDP Message Format Details
 
@@ -887,8 +1071,7 @@ publish [source=loxone;room=kitchen] home/light on
 retain [origin=ms1] home/status online
 ```
 
-Notes:
-- User properties are only sent when MQTT 5 is enabled. If you provide them while running in MQTT 3.1.x mode, they are ignored (with a log warning).
+Note:
 - Limitation: a topic must not start with a valid `[key=value;...]` block, since that prefix is interpreted as user properties.
 
 ### Common Examples
@@ -919,7 +1102,7 @@ This project was inspired by and builds upon the work of several other projects:
 - [The folks at Loxberry](https://github.com/mschlenstedt/Loxberry): For the original idea and implementation, their relentless work for the Loxone Community and sheer masterful work on Loxberry and its main plugins
 - [JoDehli (PyLoxone, pyloxone-api)](https://github.com/JoDehli/PyLoxone): For the Loxone Miniserver communication protocol implementation I adapted the websocket listener from
 - [Alladdin](https://github.com/Alladdin): For his Loxone related reference implementation and research
-- [Node-Red-Contrib-Loxone](https://github.com/codmpm/node-red-contrib-loxone): For the Node-Red Loxone plugin, which made testing much easier and provided valueable insights in handling the websocket communication
+- [Node-Red-Contrib-Loxone](https://github.com/codmpm/node-red-contrib-loxone): For the Node-Red Loxone plugin, which made testing much easier and provided valuable insights in handling the websocket communication
 - [Loxone](https://www.loxone.com/enen/kb/api/): For building such a great home automation ecosystem and providing the openness to build upon it
 
 ## Contributing
@@ -928,5 +1111,5 @@ Contributions are welcome! Please feel free to submit a Pull Request. For major 
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License.
 

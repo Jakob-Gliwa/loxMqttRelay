@@ -1,6 +1,5 @@
 [general] 'log_level' expects str, got datetime
 [general] 'base_topic' expects str, got datetime
-[general] 'cache_size' expects int, got datetime
 [broker] 'host' expects str, got datetime
 [broker] 'port' expects int, got datetime
 [broker] 'user' expects str | None, got datetime

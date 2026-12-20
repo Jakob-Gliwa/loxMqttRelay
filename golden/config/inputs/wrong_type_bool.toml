@@ -1,7 +1,6 @@
 [general]
 log_level = true
 base_topic = true
-cache_size = true
 
 [broker]
 host = true

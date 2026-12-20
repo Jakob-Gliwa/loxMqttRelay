@@ -1,0 +1,4 @@
+[miniserver]
+miniserver_port = 443
+miniserver_tls = "loxonecloud"
+miniserver_serial = "50:4f:94:a0:00:00"

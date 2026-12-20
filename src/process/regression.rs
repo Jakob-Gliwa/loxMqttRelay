@@ -19,10 +19,9 @@
 //! independent implementations of the same two answers.
 //!
 //! The corpus - anonymized real device payloads, handcrafted oddities and
-//! deterministic synthetics - is frozen into `corpus/`. It was generated once
-//! from a seeded generator and checked in rather than rebuilt here: it was
-//! always fully determined by its seed, so freezing it costs nothing and saves
-//! reimplementing a JSON encoder byte for byte.
+//! deterministic synthetics - is fixed data in `corpus/`. It was produced once
+//! from a seeded generator and checked in; nothing in the repository regenerates
+//! it, so a run always sees exactly the same documents.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
@@ -150,7 +149,11 @@ impl Pair {
     }
 
     /// Feed both and hand back `(plan output, dom output)`.
-    async fn run(&self, topic: &str, message: &str) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    async fn run(
+        &self,
+        topic: &str,
+        message: &str,
+    ) -> (Vec<(String, String)>, Vec<(String, String)>) {
         (
             self.plan.run(topic, message).await,
             self.dom.run(topic, message).await,
@@ -220,12 +223,19 @@ async fn the_two_routes_agree_over_the_whole_corpus() {
             } else {
                 &raw
             };
-            pair.apply(scenario, derive_whitelist(scenario.whitelist_step, &targets));
+            pair.apply(
+                scenario,
+                derive_whitelist(scenario.whitelist_step, &targets),
+            );
 
             // First message learns the layout, second replays it from the cache.
             for pass in ["cold", "warm"] {
-                pair.agree(&topic, payload(name), &format!("{name}/{}/{pass}", scenario.name))
-                    .await;
+                pair.agree(
+                    &topic,
+                    payload(name),
+                    &format!("{name}/{}/{pass}", scenario.name),
+                )
+                .await;
             }
         }
     }
@@ -251,14 +261,18 @@ async fn the_two_routes_agree_across_changing_schemas() {
     let mut planned = 0u64;
     for (i, message) in FUZZ.iter().enumerate() {
         let topic = format!("dev/fuzz{}", i % 20);
-        let before = pair.plan.shape_stats().1;
+        let before = pair.plan.shape_metrics().learns;
         for repeat in 0..2 {
             let out = pair
-                .agree(&topic, message, &format!("iteration {i} pass {repeat} on {topic}"))
+                .agree(
+                    &topic,
+                    message,
+                    &format!("iteration {i} pass {repeat} on {topic}"),
+                )
                 .await;
             compared += out.len();
         }
-        let built = pair.plan.shape_stats().1 - before;
+        let built = pair.plan.shape_metrics().learns - before;
         assert!(
             built <= 1,
             "iteration {i} rebuilt its plan for the identical repeat on {topic}"
@@ -277,29 +291,43 @@ async fn real_payloads_take_the_plan_route() {
     let pair = Pair::new(true, true);
     pair.apply(&PLAIN, Vec::new());
 
-    let (cached_before, built_before) = pair.plan.shape_stats();
+    let before = pair.plan.shape_metrics();
     for _ in 0..5 {
         for name in ["real_heating", "real_solar", "real_sensor"] {
             pair.run(&format!("dev/stats_{name}"), payload(name)).await;
         }
     }
-    let (cached, built) = pair.plan.shape_stats();
+    let after = pair.plan.shape_metrics();
 
     // Three plans for fifteen messages: the other twelve replayed a cached one,
     // and none of them fell back, or the payload would have left no plan behind.
-    assert_eq!(built - built_before, 3, "each topic should be planned once");
-    assert_eq!(cached - cached_before, 3, "every topic should hold a plan");
+    assert_eq!(
+        after.learns - before.learns,
+        3,
+        "each topic should be planned once"
+    );
+    assert_eq!(
+        after.plans - before.plans,
+        3,
+        "every topic should hold a plan"
+    );
 }
 
 #[tokio::test]
 async fn unplannable_payloads_fall_back_to_the_dom_route() {
     let cases = [
-        ("odd_escaped_quote", "escapes need unescaping the scanner cannot do"),
+        (
+            "odd_escaped_quote",
+            "escapes need unescaping the scanner cannot do",
+        ),
         ("odd_escaped_unicode", "\\u sequences need decoding"),
         ("odd_duplicate_key", "serde_json keeps the last duplicate"),
         ("odd_scientific_numbers", "1e3 does not render as written"),
         ("odd_truncated", "invalid JSON is forwarded verbatim"),
-        ("odd_trailing_garbage", "trailing bytes make it invalid JSON"),
+        (
+            "odd_trailing_garbage",
+            "trailing bytes make it invalid JSON",
+        ),
         ("odd_root_array", "non-object roots are forwarded verbatim"),
         ("odd_plain_text", "not JSON at all"),
     ];
@@ -307,11 +335,15 @@ async fn unplannable_payloads_fall_back_to_the_dom_route() {
     pair.apply(&PLAIN, Vec::new());
 
     for (name, reason) in cases {
-        let before = pair.plan.shape_stats();
-        pair.agree(&format!("dev/fb_{name}"), payload(name), name).await;
-        let after = pair.plan.shape_stats();
-        assert_eq!(after.1, before.1, "{name}: {reason}");
-        assert_eq!(after.0, before.0, "{name} must not leave a plan behind");
+        let before = pair.plan.shape_metrics();
+        pair.agree(&format!("dev/fb_{name}"), payload(name), name)
+            .await;
+        let after = pair.plan.shape_metrics();
+        assert_eq!(after.learns, before.learns, "{name}: {reason}");
+        assert_eq!(
+            after.plans, before.plans,
+            "{name} must not leave a plan behind"
+        );
     }
 }
 
@@ -330,19 +362,33 @@ async fn a_plan_the_document_outgrew_is_dropped() {
         pair.agree(topic, payload("real_heating"), "outgrown").await;
     }
     let planned = pair.plan.shape_metrics();
-    assert_eq!(planned.plans, before.plans + 1, "the payload should have planned");
-    assert_eq!(planned.hits, before.hits + 1, "the second message replayed it");
+    assert_eq!(
+        planned.plans,
+        before.plans + 1,
+        "the payload should have planned"
+    );
+    assert_eq!(
+        planned.hits,
+        before.hits + 1,
+        "the second message replayed it"
+    );
 
     // Same topic, a document no plan can be built for at all.
     pair.agree(topic, payload("odd_escaped_quote"), "outgrown relearn")
         .await;
     let after = pair.plan.shape_metrics();
 
-    assert_eq!(after.plans, before.plans, "the plan that no longer fits must go");
+    assert_eq!(
+        after.plans, before.plans,
+        "the plan that no longer fits must go"
+    );
     assert_eq!(after.learn_failures, before.learn_failures + 1);
     // Fetching the plan counted a hit; it was taken back when the plan turned
     // out not to carry the document.
-    assert_eq!(after.hits, planned.hits, "a plan that did not fit is not a hit");
+    assert_eq!(
+        after.hits, planned.hits,
+        "a plan that did not fit is not a hit"
+    );
 }
 
 /// Nothing is gained by scanning a document that will be refused again.
@@ -354,7 +400,8 @@ async fn a_topic_that_refuses_everything_stops_being_offered_a_plan() {
 
     let before = pair.plan.shape_metrics();
     for _ in 0..shape::NEGATIVE_STRIKES {
-        pair.agree(topic, payload("odd_escaped_quote"), "arming").await;
+        pair.agree(topic, payload("odd_escaped_quote"), "arming")
+            .await;
     }
     let armed = pair.plan.shape_metrics();
 
@@ -362,7 +409,10 @@ async fn a_topic_that_refuses_everything_stops_being_offered_a_plan() {
         armed.learn_failures,
         before.learn_failures + u64::from(shape::NEGATIVE_STRIKES)
     );
-    assert_eq!(armed.negative_skips, before.negative_skips, "not held back yet");
+    assert_eq!(
+        armed.negative_skips, before.negative_skips,
+        "not held back yet"
+    );
     assert_eq!(armed.unplannable, before.unplannable + 1);
 
     for _ in 0..20 {
@@ -433,7 +483,8 @@ async fn a_topic_that_becomes_plannable_again_recovers() {
         armed.negative_skips + u64::from(shape::NEGATIVE_RETRY_EVERY) - 1
     );
 
-    pair.agree(topic, payload("real_sensor"), "recovering").await;
+    pair.agree(topic, payload("real_sensor"), "recovering")
+        .await;
     let recovered = pair.plan.shape_metrics();
 
     assert_eq!(
@@ -554,7 +605,10 @@ async fn the_boolean_mapping_is_pinned() {
     pair.apply(&PLAIN, Vec::new());
     let out = pair.agree("dev/booleans", &message, "booleans").await;
 
-    let expected: Vec<String> = raw.iter().map(|v| pair.plan.convert_boolean(v)).collect();
+    let expected: Vec<String> = raw
+        .iter()
+        .map(|v| flatten::convert_bool_value(v).into_owned())
+        .collect();
     assert_eq!(
         out.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(),
         expected
@@ -602,13 +656,16 @@ async fn normalization_is_pinned() {
 
     for topic in ["dev/norm", "dev/a%b/norm", "dev%norm"] {
         let out = pair.agree(topic, &message, topic).await;
-        assert!(!out.is_empty(), "the payload must produce targets to compare");
+        assert!(
+            !out.is_empty(),
+            "the payload must produce targets to compare"
+        );
 
-        // Every input name the flattener produced has to be the one the cached
-        // normalizer gives for the target that produced it.
+        // Every input name the flattener produced has to be the normalized
+        // form of the target that produced it.
         let expected: BTreeSet<String> = keys
             .iter()
-            .map(|key| pair.plan.normalize_topic(&format!("{topic}/{key}")))
+            .map(|key| flatten::normalize_topic_str(&format!("{topic}/{key}")))
             .collect();
         let produced: BTreeSet<String> = out.iter().map(|(input, _)| input.clone()).collect();
         assert_eq!(produced, expected);
@@ -624,7 +681,9 @@ async fn boolean_conversion_can_be_turned_off() {
     pair.apply(&PLAIN, Vec::new());
     let message = r#"{"a":"on","b":"OFF","c":true,"d":false,"e":"true","f":1,"g":"x"}"#;
 
-    let out = pair.agree("dev/raw_booleans", message, "raw booleans").await;
+    let out = pair
+        .agree("dev/raw_booleans", message, "raw booleans")
+        .await;
     assert_eq!(
         out.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
         ["on", "OFF", "true", "false", "true", "1", "x"]
@@ -656,7 +715,9 @@ async fn the_two_routes_agree_without_boolean_conversion() {
 async fn a_real_message_yields_one_value_per_leaf() {
     let pair = Pair::new(true, true);
     pair.apply(&PLAIN, Vec::new());
-    let out = pair.agree("dev/batching", payload("real_heating"), "heating").await;
+    let out = pair
+        .agree("dev/batching", payload("real_heating"), "heating")
+        .await;
     assert_eq!(out.len(), 56);
 }
 
@@ -678,7 +739,7 @@ async fn value_changes_do_not_need_a_relearn() {
     let topic = "dev/values";
 
     pair.run(topic, r#"{"t":20.5,"s":"on"}"#).await;
-    let before = pair.plan.shape_stats().1;
+    let before = pair.plan.shape_metrics().learns;
     let out = pair
         .agree(topic, r#"{"t":-3.25,"s":"OFF"}"#, "value change")
         .await;
@@ -691,7 +752,7 @@ async fn value_changes_do_not_need_a_relearn() {
         ]
     );
     assert_eq!(
-        pair.plan.shape_stats().1,
+        pair.plan.shape_metrics().learns,
         before,
         "different values in the same layout must replay the cached plan"
     );
@@ -710,9 +771,7 @@ async fn filter_updates_invalidate_learned_plans() {
 
         for core in [&pair.plan, &pair.dom] {
             match mutation {
-                "whitelist" => {
-                    core.update_topic_whitelist(vec!["dev_invalidate_keep".to_string()])
-                }
+                "whitelist" => core.update_topic_whitelist(vec!["dev_invalidate_keep".to_string()]),
                 "subscription_filters" => core
                     .update_subscription_filters(vec!["/drop$".to_string()])
                     .expect("valid"),

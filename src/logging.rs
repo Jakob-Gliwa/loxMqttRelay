@@ -1,9 +1,8 @@
 //! Where log output goes, and at what level.
 //!
-//! The precedence is the one `utils.setup_logging` established: `--log-level`
-//! beats `LOG_LEVEL`, which beats `general.log_level` in the file. The env var
-//! is what `docker-entrypoint.sh` used to translate into a flag; it is read
-//! directly now, so the script has nothing left to do.
+//! The precedence is: `--log-level` beats `LOG_LEVEL`, which beats
+//! `general.log_level` in the file. The env var is read directly, so a
+//! container needs no entrypoint script to turn it into a flag.
 //!
 //! There is one ordering problem worth naming. env_logger fixes its filter at
 //! `init()`, but the third source lives in a file whose *loading* is itself
@@ -19,12 +18,11 @@ use log::LevelFilter;
 
 use crate::cli::Args;
 
-/// Install the logger, and report what decided its level.
+/// Install the logger, and say at DEBUG what decided its level.
 ///
-/// Returns the level so the banner can name it. `RUST_LOG` still overrides
-/// everything, per module, which is why the level here is a *default* filter
-/// rather than a hard setting.
-pub fn init(args: &Args) -> LevelFilter {
+/// `RUST_LOG` still overrides everything, per module, which is why the level
+/// here is a *default* filter rather than a hard setting.
+pub fn init(args: &Args) {
     let (level, source) = resolve(args);
 
     env_logger::Builder::from_env(
@@ -45,7 +43,6 @@ pub fn init(args: &Args) -> LevelFilter {
     .init();
 
     log::debug!("Log level {level} taken from {source}");
-    level
 }
 
 fn resolve(args: &Args) -> (LevelFilter, &'static str) {
@@ -92,6 +89,10 @@ fn parse_level(text: &str) -> Option<LevelFilter> {
 }
 
 #[cfg(test)]
+#[allow(
+    unsafe_code,
+    reason = "set_var/remove_var on LOG_LEVEL; nextest runs each test in its own process"
+)]
 mod tests {
     use super::*;
     use crate::cli::LogLevel;

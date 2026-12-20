@@ -14,6 +14,11 @@ use log::{error, info};
 
 use loxmqttrelay::{Exit, Relay, Signals, cli, config, logging};
 
+/// musl's malloc takes one global lock per allocation; see the note on the
+/// `mimalloc` dependency in Cargo.toml for what that cost on the hot path.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// How long the runtime is given to let its tasks finish before the process
 /// ends. Everything that matters has already been closed by `shutdown`; this is
 /// only so the sockets are released before a re-exec re-binds them.
@@ -31,7 +36,10 @@ fn main() {
 
     loxmqttrelay::banner::log_runtime_environment(&config.snapshot(), &args.config);
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(e) => {
             error!("Could not start the async runtime: {e}");
@@ -41,8 +49,10 @@ fn main() {
 
     let (signals, stop_rx) = Signals::new();
     let outcome = runtime.block_on(async move {
-        let relay = Arc::new(Relay::build(config, signals)?);
-        relay.run(stop_rx).await
+        // `run` reports its own failures; one here never got that far, so it
+        // is reported here.
+        let relay = Relay::build(config, signals).inspect_err(|e| error!("{e}"))?;
+        Arc::new(relay).run(stop_rx).await
     });
 
     runtime.shutdown_timeout(RUNTIME_GRACE);

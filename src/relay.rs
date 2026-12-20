@@ -14,16 +14,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use log::{debug, error, info, warn};
 use tokio::sync::watch;
 
-use crate::config::{ConfigSection, ConfigStore, ListMode};
 use crate::config::value::CfgValue;
-use crate::control::{ControlSink, NativeControlSink};
+use crate::config::{ConfigSection, ConfigStore, ListMode};
+use crate::control::{ControlHandler, ControlSink};
 use crate::error::RelayError;
 use crate::miniserver::{LoxEgress, MiniserverClient};
 use crate::mqtt::MqttClient;
 use crate::process::{Core, CoreConfig, MqttTopics};
 use crate::signals::{Signals, StopReason};
 use crate::udp::UdpServer;
-use crate::whitelist::{self, Endpoint};
+use crate::whitelist;
 
 /// What the caller should do once the relay has stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,15 +49,14 @@ pub struct Relay {
 impl Relay {
     /// Build every component from the loaded configuration.
     ///
-    /// Ordered the way `MQTTRelay.__init__` was, and for the same reason: both
-    /// clients own connection state the core shares, so they have to exist
-    /// before it does.
+    /// Ordered by what depends on what: both clients own connection state the
+    /// core shares, so they have to exist before it does.
     pub fn build(config: Arc<ConfigStore>, signals: Signals) -> Result<Self, RelayError> {
         let snapshot = config.snapshot();
         let topics = MqttTopics::from_base(&snapshot.general.base_topic);
 
-        let mqtt = MqttClient::build(&snapshot);
-        let miniserver = MiniserverClient::build(&snapshot);
+        let mqtt = MqttClient::build(&snapshot)?;
+        let miniserver = MiniserverClient::build(&snapshot)?;
         let udp = UdpServer::build(&snapshot, mqtt.shared());
 
         let core = Core::new(
@@ -69,7 +68,6 @@ impl Relay {
                 // Sync on => the Miniserver's virtual inputs are the allow-list.
                 // An empty set must then block, not open the floodgates.
                 whitelist_required: snapshot.miniserver.sync_with_miniserver,
-                cache_size: usize::try_from(snapshot.general.cache_size).unwrap_or(usize::MAX),
                 expand_json: snapshot.processing.expand_json,
                 convert_booleans: snapshot.processing.convert_booleans,
             },
@@ -105,6 +103,9 @@ impl Relay {
             async move {
                 loop {
                     signals.resync_requested().await;
+                    // A resync follows a reconnect, and a reconnect is where
+                    // a renewed certificate with a new key shows up.
+                    relay.remember_miniserver_key();
                     relay.handle_miniserver_sync().await;
                 }
             }
@@ -121,10 +122,7 @@ impl Relay {
 
         info!("MQTT Relay started");
         let _ = stop_rx.wait_for(Option::is_some).await;
-        let restart = stop_rx
-            .borrow()
-            .as_ref()
-            .is_some_and(|stop| stop.restart);
+        let restart = stop_rx.borrow().as_ref().is_some_and(|stop| stop.restart);
 
         worker.abort();
         self.shutdown().await;
@@ -133,17 +131,13 @@ impl Relay {
 
     /// The startup sequence, in the order that matters.
     async fn start(&self) -> Result<(), RelayError> {
-        crate::miniserver::connect_with(
-            self.miniserver.shared(),
-            self.miniserver.connect_config(),
-            self.miniserver.url(),
-            Arc::new(self.signals.clone()),
-        )
-        .await?;
+        crate::miniserver::connect_with(&self.miniserver, Arc::new(self.signals.clone())).await?;
+        self.remember_miniserver_serial();
+        self.remember_miniserver_key();
 
         self.handle_miniserver_sync().await;
 
-        let control: Arc<dyn ControlSink> = Arc::new(NativeControlSink::new(
+        let control: Arc<dyn ControlSink> = Arc::new(ControlHandler::new(
             Arc::clone(&self.config),
             self.mqtt.shared(),
             self.topics.config_response.clone(),
@@ -180,6 +174,41 @@ impl Relay {
         Ok(())
     }
 
+    /// Write the serial the first connection learned to the file.
+    ///
+    /// Until it is there, every restart - and a `config/set` is one - accepts
+    /// whichever Loxone Cloud certificate answers first. Once it is, that
+    /// question is settled for good: the serial never changes.
+    fn remember_miniserver_serial(&self) {
+        let Some(serial) = self.miniserver.shared().miniserver_serial() else {
+            return;
+        };
+        if self.config.remember_miniserver_serial(&serial) {
+            warn!(
+                "Learned the Miniserver serial {serial} from its certificate and saved it as \
+                 'miniserver_serial'. Compare it with the serial on the device or in Loxone \
+                 Config: from now on only that Miniserver is accepted"
+            );
+        }
+    }
+
+    /// Write the key of the certificate that just passed to the file.
+    ///
+    /// `loxonecloud-offline` holds an expired certificate against it, so it has
+    /// to be on disk before the Miniserver loses its internet access, and has
+    /// to follow a renewal that changed the key.
+    fn remember_miniserver_key(&self) {
+        let Some(key) = self.miniserver.shared().miniserver_key() else {
+            return;
+        };
+        if self.config.remember_miniserver_key(&key) {
+            info!(
+                "Saved the key of the Miniserver's verified certificate as \
+                 'miniserver_cert_sha256' ({key})"
+            );
+        }
+    }
+
     /// Close the inputs first, then the connections.
     ///
     /// UDP and MQTT are the two ways work enters the relay, so closing them
@@ -202,10 +231,11 @@ impl Relay {
     /// Say what was lost during this run, if anything was.
     ///
     /// Each loss was already logged as it happened, at WARNING, with everything
-    /// in it. This is the count, at the one moment it can be complete - and it
-    /// is what makes the two bounded rings worth keeping: they are a diagnostic,
-    /// and a diagnostic nothing ever reads is just a memory leak with good
-    /// intentions.
+    /// in it. This is the summary at shutdown - and it is what makes the two
+    /// bounded rings worth keeping: they are a diagnostic, and a diagnostic
+    /// nothing ever reads is just a memory leak with good intentions. The rings
+    /// hold only the most recent losses, so the counts are of what they kept,
+    /// not of everything that was lost.
     fn report_losses(&self) {
         let publishes = self.mqtt.shared().take_undelivered();
         let writes = self.miniserver.shared().take_undelivered();
@@ -213,10 +243,9 @@ impl Relay {
             return;
         }
         warn!(
-            "Messages were lost during this run: {} MQTT publish(es) and {} Miniserver write(s) \
-             could not be delivered. The last {} and {} of each are above, at WARNING.",
-            publishes.len(),
-            writes.len(),
+            "Messages were lost during this run: at least {} MQTT publish(es) and {} \
+             Miniserver write(s) could not be delivered. Each was logged above, at WARNING; \
+             only the most recent ones are counted here.",
             publishes.len(),
             writes.len()
         );
@@ -234,28 +263,21 @@ impl Relay {
             return;
         }
 
-        let endpoint = Endpoint::new(
-            &snapshot.miniserver.miniserver_ip,
-            u16::try_from(snapshot.miniserver.miniserver_port).unwrap_or(80),
-        );
-        let fetched = match endpoint {
-            Ok(endpoint) => {
-                whitelist::sync_whitelist(
-                    &endpoint,
-                    &snapshot.miniserver.miniserver_user,
-                    &snapshot.miniserver.miniserver_pass,
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        };
+        // Over the websocket session, which `start` opens before the first
+        // sync and whose reconnect is what asks for the later ones.
+        let fetched = self
+            .miniserver
+            .shared()
+            .config_xml()
+            .await
+            .and_then(|config_xml| whitelist::inputs_from(&config_xml));
         self.apply_whitelist(fetched);
     }
 
     /// What to do with whatever the sync came back with.
     ///
     /// Separate from the fetch so the three outcomes can be exercised without a
-    /// Miniserver, a stub server or a network at all - which is what
+    /// Miniserver or a network at all - which is what
     /// `tests::a_*_sync_*` do. The split is honest either way: getting the list
     /// and deciding what it means are different jobs.
     fn apply_whitelist(&self, fetched: Result<Vec<String>, whitelist::SyncError>) {
@@ -311,7 +333,12 @@ impl Relay {
             "Shape cache: {} plan(s) held, {} built, {} message(s) replayed, {} fell back to the \
              DOM route ({} of those held back), {} document(s) no plan could be built for, {} \
              topic(s) currently held back",
-            m.plans, m.learns, m.hits, m.dom_fallbacks, m.negative_skips, m.learn_failures,
+            m.plans,
+            m.learns,
+            m.hits,
+            m.dom_fallbacks,
+            m.negative_skips,
+            m.learn_failures,
             m.unplannable
         );
     }
@@ -326,7 +353,10 @@ impl Relay {
         use tokio::signal::unix::{SignalKind, signal};
 
         let signals = self.signals.clone();
-        match (signal(SignalKind::interrupt()), signal(SignalKind::terminate())) {
+        match (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) {
             (Ok(mut interrupt), Ok(mut terminate)) => {
                 tokio::spawn(async move {
                     tokio::select! {
@@ -372,7 +402,7 @@ mod tests {
     /// The order the relay subscribes in is the order the SUBACK reasons come
     /// back in, so `review_suback` reads them against this list.
     #[test]
-    fn the_subscription_order_is_the_one_main_py_used() {
+    fn the_subscriptions_are_the_config_topics_then_the_startup_event() {
         let topics = MqttTopics::from_base("r/");
         assert_eq!(
             topics.subscriptions(),
@@ -430,7 +460,7 @@ mod tests {
     // -- the whitelist sync -------------------------------------------------
     //
     // All three outcomes, driven through `apply_whitelist` so none of them
-    // needs a Miniserver, a stub server or a network.
+    // needs a Miniserver or a network.
 
     fn relay_with(config: AppConfig) -> (Arc<Relay>, PathBuf) {
         let dir = scratch("relay");
@@ -503,7 +533,7 @@ mod tests {
     fn a_failed_sync_keeps_the_configured_whitelist() {
         let (relay, dir) = relay_with(synced());
 
-        relay.apply_whitelist(Err(crate::whitelist::SyncError::NoHost));
+        relay.apply_whitelist(Err(whitelist::SyncError::NotConnected));
 
         let expected: BTreeSet<String> =
             ["initial_topic1".to_owned(), "initial_topic2".to_owned()].into();
@@ -527,7 +557,7 @@ mod tests {
         relay.apply_whitelist(Ok(Vec::new()));
         assert!(!file.exists(), "an empty sync wrote the file");
 
-        relay.apply_whitelist(Err(crate::whitelist::SyncError::NoHost));
+        relay.apply_whitelist(Err(whitelist::SyncError::NotConnected));
         assert!(!file.exists(), "a failed sync wrote the file");
 
         // A successful one does, which is what makes the above meaningful.
@@ -536,13 +566,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The download needs the websocket session's token, so a sync that runs
+    /// while there is none - a startup event arriving during a reconnect -
+    /// gives up at once and keeps the whitelist. The reconnect resyncs anyway.
+    #[tokio::test]
+    async fn a_sync_without_a_websocket_session_keeps_the_whitelist() {
+        let (relay, dir) = relay_with(synced());
+
+        relay.handle_miniserver_sync().await;
+
+        let expected: BTreeSet<String> =
+            ["initial_topic1".to_owned(), "initial_topic2".to_owned()].into();
+        assert_eq!(relay.config.snapshot().topics.topic_whitelist, expected);
+        assert!(
+            !dir.join("config.toml").exists(),
+            "a failed sync wrote the file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// With sync off nothing is fetched and nothing changes.
     #[tokio::test]
     async fn sync_switched_off_leaves_the_whitelist_alone() {
         let mut config = synced();
         config.miniserver.sync_with_miniserver = false;
-        // An address that would fail immediately if it were ever dialled.
-        config.miniserver.miniserver_ip = String::new();
         let (relay, dir) = relay_with(config);
 
         relay.handle_miniserver_sync().await;

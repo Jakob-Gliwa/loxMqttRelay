@@ -1,7 +1,6 @@
 [general]
 log_level = "x"
 base_topic = "x"
-cache_size = "x"
 
 [broker]
 host = "x"

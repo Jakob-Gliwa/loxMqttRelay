@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,12 +20,13 @@ use bytes::Bytes;
 use bytestring::ByteString;
 use log::{Level, debug, error, info, log_enabled, warn};
 use tokio::net::UdpSocket;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::mqtt::MqttShared;
 use crate::config::AppConfig;
 use crate::error::RelayError;
+use crate::mqtt::{MqttShared, status_topic_for};
+use crate::process::MqttTopics;
 use crate::util::{is_space, lock_recover, loggable, strip_space};
 
 /// Upper bound for the "warn once per sender" bookkeeping, so a flood of
@@ -33,6 +35,17 @@ const MAX_TRACKED_REJECTED_SOURCES: usize = 64;
 
 /// The largest payload a UDP datagram can carry, so nothing is ever truncated.
 const MAX_DATAGRAM: usize = 65_535;
+
+/// How many datagrams may be on their way to the broker at once.
+///
+/// Each one is a task holding its topic and payload until the publish is
+/// handed over, and that waits whenever the broker is slow. Without a ceiling a
+/// burst - or a flood from a spoofed sender address, which the source filter
+/// cannot tell apart - grows them without limit. A Miniserver sends a handful
+/// at a time and the queue is normally empty, so this is generous: past it,
+/// datagrams are dropped and counted rather than queued. At the largest
+/// datagram it bounds what they can hold to 64 MiB.
+const MAX_IN_FLIGHT_PUBLISHES: usize = 1024;
 
 /// How long to wait between attempts to resolve a configured sender that did
 /// not resolve at startup. Every datagram is dropped in the meantime, so this
@@ -45,11 +58,11 @@ type UserProperties = Vec<(String, String)>;
 // Text handling
 // ---------------------------------------------------------------------------
 
-/// `bytes.decode('utf-8', errors='ignore')`.
+/// Decode UTF-8, dropping every byte that is not part of a valid sequence.
 ///
 /// Not `String::from_utf8_lossy`: that substitutes U+FFFD, which would put a
 /// character into the topic or the payload that the Miniserver never sent.
-/// `errors='ignore'` drops the offending bytes instead, and so does this.
+/// This drops the offending bytes instead.
 fn decode_utf8_ignore(data: &[u8]) -> Cow<'_, str> {
     match std::str::from_utf8(data) {
         Ok(text) => Cow::Borrowed(text),
@@ -277,6 +290,48 @@ fn parse_udp_message(udpmsg: &str) -> Option<ParsedMessage<'_>> {
 }
 
 // ---------------------------------------------------------------------------
+// Topics a datagram may not publish to
+// ---------------------------------------------------------------------------
+
+/// The relay's own topics: its control topics, the config response and the
+/// status topic.
+///
+/// The relay subscribes to its control topics, so a datagram that published to
+/// `config/set` would be a remote configuration change made with the relay's
+/// own broker credentials - past every broker ACL that keeps the sender off
+/// that topic, and by anything that gets one datagram past the sender filter.
+/// The response and status topics are refused alongside them because nothing
+/// but the relay has a reason to write there.
+///
+/// Exact names, not the `base_topic` prefix: MQTT matches topic names byte for
+/// byte, so these are the only spellings that reach the subscription, and the
+/// Miniserver may well publish its own data under the same prefix.
+fn reserved_topics(base_topic: &str) -> HashSet<String> {
+    let topics = MqttTopics::from_base(base_topic);
+    let mut reserved: HashSet<String> = topics.subscriptions().into_iter().collect();
+    reserved.insert(topics.config_response);
+    reserved.insert(status_topic_for(base_topic));
+    reserved
+}
+
+/// Why a parsed topic must not be published, if it must not.
+///
+/// Wildcards and NUL are not valid in a PUBLISH topic name: a broker answers
+/// one with a disconnect, so forwarding it would cost the relay its session
+/// over a single bad datagram.
+fn topic_refusal(topic: &str, reserved: &HashSet<String>) -> Option<&'static str> {
+    if reserved.contains(topic) {
+        Some("it is one of the relay's own control or status topics")
+    } else if topic.contains(['+', '#']) {
+        Some("MQTT wildcards are not allowed in a published topic")
+    } else if topic.contains('\0') {
+        Some("a topic may not contain NUL")
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Allowed senders
 // ---------------------------------------------------------------------------
 
@@ -306,7 +361,7 @@ fn host_part(address: &str) -> &str {
 /// same sender rather than two strings that happen to disagree.
 ///
 /// IPv6 results are rejected rather than added to the allowlist: the UDP
-/// listener binds `0.0.0.0` only (see [`UdpListener::start`]), so a sender
+/// listener binds `0.0.0.0` only (see [`start_with`]), so a sender
 /// address that resolved to IPv6 can never actually show up on that socket. An
 /// allowlist that quietly included it would look configured while staying
 /// deaf forever - clearer to say so at resolution time and treat the host as
@@ -395,8 +450,8 @@ fn is_non_public_v4(addr: Ipv4Addr) -> bool {
         .any(|(net, prefix)| in_prefix(&octets, &net.octets(), *prefix))
 }
 
-/// [`is_non_public_v4`]'s counterpart, following `ipaddress.IPv6Address.is_private`,
-/// including its delegation for IPv4-mapped addresses.
+/// [`is_non_public_v4`]'s counterpart for IPv6: the same notion of "not a public
+/// address", including the delegation of IPv4-mapped addresses to the IPv4 check.
 fn is_non_public_v6(addr: Ipv6Addr) -> bool {
     const NETS: &[(Ipv6Addr, u32)] = &[
         (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1), 128),
@@ -462,8 +517,8 @@ fn warn_about_public_addresses(addresses: &HashSet<IpAddr>) {
     );
 }
 
-/// Addresses as one comma-separated line, ordered by their text form:
-/// by their text form, not numerically.
+/// Addresses as one comma-separated line, ordered by their text form,
+/// not numerically.
 fn sorted_listing(addresses: impl Iterator<Item = IpAddr>) -> String {
     let mut sorted: Vec<String> = addresses.map(|addr| addr.to_string()).collect();
     sorted.sort_unstable();
@@ -683,13 +738,58 @@ fn format_properties(properties: &Option<UserProperties>) -> String {
     }
 }
 
+/// The datagrams on their way to the broker, and those turned away for lack
+/// of room; see [`MAX_IN_FLIGHT_PUBLISHES`].
+struct Backlog {
+    slots: Arc<Semaphore>,
+    /// Dropped since the last one that got through. Logged as a count once
+    /// there is room again, so a flood costs two log lines, not one per datagram.
+    shed: AtomicU64,
+}
+
+impl Backlog {
+    fn new(capacity: usize) -> Self {
+        Backlog {
+            slots: Arc::new(Semaphore::new(capacity)),
+            shed: AtomicU64::new(0),
+        }
+    }
+
+    /// A slot for one publish, or `None` if every slot is taken.
+    fn admit(&self, addr: SocketAddr) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        match Arc::clone(&self.slots).try_acquire_owned() {
+            Ok(permit) => {
+                let shed = self.shed.swap(0, Ordering::Relaxed);
+                if shed > 0 {
+                    warn!("UDP-IN has room again; {shed} datagram(s) were dropped meanwhile");
+                }
+                Some(permit)
+            }
+            Err(_) => {
+                if self.shed.fetch_add(1, Ordering::Relaxed) == 0 {
+                    warn!(
+                        "UDP-IN dropping datagrams: {MAX_IN_FLIGHT_PUBLISHES} are already waiting \
+                         for the broker (first dropped from {addr})"
+                    );
+                }
+                None
+            }
+        }
+    }
+}
+
 /// Parse one datagram and hand the result to MQTT.
 ///
 /// The publish is spawned rather than awaited: it can block on the client's
 /// command channel, and a socket that stops being read is a socket that loses
-/// datagrams in the kernel buffer. The asyncio version spawned a task per
-/// datagram for the same reason.
-fn handle_datagram(shared: &Arc<MqttShared>, data: &[u8], addr: SocketAddr) {
+/// datagrams in the kernel buffer.
+fn handle_datagram(
+    shared: &Arc<MqttShared>,
+    reserved: &HashSet<String>,
+    backlog: &Backlog,
+    data: &[u8],
+    addr: SocketAddr,
+) {
     let msg = decode_utf8_ignore(data);
     // DEBUG, not INFO: the datagram carries whatever the Miniserver sends, and
     // that is nobody's business at the default level.
@@ -705,6 +805,14 @@ fn handle_datagram(shared: &Arc<MqttShared>, data: &[u8], addr: SocketAddr) {
         user_properties,
     } = parsed;
 
+    if let Some(reason) = topic_refusal(&topic, reserved) {
+        warn!(
+            "Dropped UDP datagram from {addr} for '{}': {reason}",
+            loggable(&topic)
+        );
+        return;
+    }
+
     if log_enabled!(Level::Debug) {
         debug!(
             "Publishing{}: '{}'='{}' properties={}",
@@ -714,6 +822,12 @@ fn handle_datagram(shared: &Arc<MqttShared>, data: &[u8], addr: SocketAddr) {
             format_properties(&user_properties)
         );
     }
+
+    // Checked last, so only a datagram that would really be published takes a
+    // slot, and before the copies below, so a dropped one costs nothing more.
+    let Some(permit) = backlog.admit(addr) else {
+        return;
+    };
 
     let shared = Arc::clone(shared);
     // The datagram buffer is gone by the time the task runs, so both have to be
@@ -727,21 +841,24 @@ fn handle_datagram(shared: &Arc<MqttShared>, data: &[u8], addr: SocketAddr) {
     // gone. Nothing retries it - QoS 0, no outbox - so that line is all that is
     // left of the command the Miniserver sent.
     tokio::spawn(async move {
-        // The reason is not read here: record_drop has already logged it.
-        let _ = shared
+        // A loss is logged and remembered by the publish itself.
+        shared
             .publish(topic, payload, retain, properties, Some(addr))
             .await;
+        drop(permit);
     });
 }
 
 async fn serve(
     socket: UdpSocket,
     shared: Arc<MqttShared>,
+    reserved: HashSet<String>,
     mut filter: SourceFilter,
     mut late_addresses: mpsc::Receiver<HashSet<IpAddr>>,
     shutdown: Arc<Notify>,
 ) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
+    let backlog = Backlog::new(MAX_IN_FLIGHT_PUBLISHES);
     loop {
         tokio::select! {
             _ = shutdown.notified() => break,
@@ -753,7 +870,7 @@ async fn serve(
             received = socket.recv_from(&mut buf) => match received {
                 Ok((len, addr)) => {
                     if filter.allows(addr.ip()) {
-                        handle_datagram(&shared, &buf[..len], addr);
+                        handle_datagram(&shared, &reserved, &backlog, &buf[..len], addr);
                     }
                 }
                 Err(e) => {
@@ -774,7 +891,7 @@ async fn serve(
 /// can leave a permit behind (see there), and a permit outliving its run would
 /// end the next one on its first poll.
 ///
-/// [`stop`]: UdpServer::stop
+/// [`stop`]: UdpServer::signal_stop
 pub(crate) struct Running {
     shutdown: Arc<Notify>,
     task: JoinHandle<()>,
@@ -790,14 +907,17 @@ impl Running {
 
 /// The relay's UDP listener.
 ///
-/// Construct it alongside the MQTT client, then [`UdpServer::start`] once the
-/// broker connection is up and [`UdpServer::stop`] on shutdown.
+/// Construct it alongside the MQTT client, then start it with [`start_with`]
+/// once the broker connection is up and end it with [`UdpServer::signal_stop`]
+/// and [`stop_with`] on shutdown.
 pub(crate) struct UdpServer {
     shared: Arc<MqttShared>,
     port: u16,
     miniserver_ip: String,
     allowed_sources: Vec<String>,
     filter_enabled: bool,
+    /// Topics a datagram may not publish to; see [`reserved_topics`].
+    reserved: HashSet<String>,
     /// Shared with the `start` future, which is what actually spawns the loop.
     running: Arc<Mutex<Option<Running>>>,
 }
@@ -814,6 +934,7 @@ pub(crate) struct StartParams {
     miniserver_ip: String,
     allowed_sources: Vec<String>,
     filter_enabled: bool,
+    reserved: HashSet<String>,
 }
 
 /// Bind the socket, set up the source filter, and start the receive loop.
@@ -825,6 +946,7 @@ pub(crate) async fn start_with(params: StartParams) -> Result<(), RelayError> {
         miniserver_ip,
         allowed_sources,
         filter_enabled,
+        reserved,
     } = params;
 
     // Binding first would report this as "address already in use", which says
@@ -872,6 +994,7 @@ pub(crate) async fn start_with(params: StartParams) -> Result<(), RelayError> {
     let task = tokio::spawn(serve(
         socket,
         shared,
+        reserved,
         filter,
         late_addresses,
         Arc::clone(&shutdown),
@@ -905,6 +1028,7 @@ impl UdpServer {
             miniserver_ip: self.miniserver_ip.clone(),
             allowed_sources: self.allowed_sources.clone(),
             filter_enabled: self.filter_enabled,
+            reserved: self.reserved.clone(),
         }
     }
 
@@ -933,10 +1057,12 @@ impl UdpServer {
     pub(crate) fn build(config: &AppConfig, shared: Arc<MqttShared>) -> Self {
         UdpServer {
             shared,
-            port: u16::try_from(config.udp.udp_in_port).unwrap_or(11884),
+            port: u16::try_from(config.udp.udp_in_port)
+                .expect("udp_in_port is validated to 1..=65535"),
             miniserver_ip: config.miniserver.miniserver_ip.clone(),
             allowed_sources: config.udp.udp_allowed_sources.clone(),
             filter_enabled: config.udp.udp_source_filter_enabled,
+            reserved: reserved_topics(&config.general.base_topic),
             running: Arc::new(Mutex::new(None)),
         }
     }
@@ -945,6 +1071,24 @@ impl UdpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Past the ceiling a datagram is turned away instead of queued, the
+    /// turned-away ones are counted, and a slot freed by a finished publish is
+    /// usable again - with the count reset, so it is reported once.
+    #[test]
+    fn the_backlog_sheds_past_its_ceiling_and_recovers() {
+        let backlog = Backlog::new(2);
+        let addr: SocketAddr = "192.168.1.10:4711".parse().unwrap();
+        let first = backlog.admit(addr).expect("room for the first");
+        let _second = backlog.admit(addr).expect("room for the second");
+        assert!(backlog.admit(addr).is_none());
+        assert!(backlog.admit(addr).is_none());
+        assert_eq!(backlog.shed.load(Ordering::Relaxed), 2);
+
+        drop(first);
+        assert!(backlog.admit(addr).is_some());
+        assert_eq!(backlog.shed.load(Ordering::Relaxed), 0);
+    }
 
     /// The parse result in the shape the table below reads best in: the command
     /// as a word, owned strings, properties as plain pairs.
@@ -976,10 +1120,10 @@ mod tests {
     static RECORDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     impl log::Log for Recorder {
-        fn enabled(&self, _: &log::Metadata) -> bool {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
             true
         }
-        fn log(&self, record: &log::Record) {
+        fn log(&self, record: &log::Record<'_>) {
             if let Ok(mut lines) = RECORDED.lock() {
                 lines.push(format!("{} {}", record.level(), record.args()));
             }
@@ -1099,13 +1243,13 @@ mod tests {
         // set is not `char::is_whitespace`: the four ASCII separators below are
         // missing from it, and a Miniserver that sends one would otherwise get
         // a topic with a control character embedded in it.
-        const PY_SPACE: &[char] = &[
+        const SEPARATORS: &[char] = &[
             '\u{9}', '\u{a}', '\u{b}', '\u{c}', '\u{d}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{1f}',
             '\u{20}', '\u{85}', '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}',
             '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}',
             '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
         ];
-        for c in PY_SPACE {
+        for c in SEPARATORS {
             assert!(is_space(*c), "U+{:04X} has to split", *c as u32);
             assert_eq!(
                 parse(&format!("publish{c}topic{c}payload")),
@@ -1349,8 +1493,7 @@ mod tests {
 
     #[test]
     fn invalid_utf8_is_dropped_rather_than_replaced() {
-        // What `errors='ignore'` does: the bad byte disappears, and no U+FFFD
-        // is invented in its place.
+        // The bad byte disappears, and no U+FFFD is invented in its place.
         assert_eq!(decode_utf8_ignore(b"topic v\xffalue"), "topic value");
         assert_eq!(decode_utf8_ignore(b"\xff\xfe"), "");
         assert_eq!(decode_utf8_ignore("gültig".as_bytes()), "gültig");
@@ -1387,7 +1530,10 @@ mod tests {
         assert_eq!(resolve_host("2606:4700::1"), HashSet::new());
         assert_eq!(resolve_host("::1"), HashSet::new());
         // A resolvable IPv4 address is unaffected.
-        assert_eq!(resolve_host("192.168.1.10"), HashSet::from([ip("192.168.1.10")]));
+        assert_eq!(
+            resolve_host("192.168.1.10"),
+            HashSet::from([ip("192.168.1.10")])
+        );
     }
 
     #[test]
@@ -1407,7 +1553,13 @@ mod tests {
             assert!(is_non_public(ip(address)), "{address} should be non-public");
         }
 
-        for address in ["84.1.2.3", "8.8.8.8", "172.32.0.1", "192.0.0.9", "2606:4700::1"] {
+        for address in [
+            "84.1.2.3",
+            "8.8.8.8",
+            "172.32.0.1",
+            "192.0.0.9",
+            "2606:4700::1",
+        ] {
             assert!(!is_non_public(ip(address)), "{address} should be public");
         }
     }
@@ -1610,10 +1762,16 @@ mod tests {
         // No client was ever set on it, so every publish is dropped.
         let shared = Arc::new(MqttShared::new());
         let addr: SocketAddr = "192.168.1.10:4711".parse().unwrap();
-        handle_datagram(&shared, b"retain home/status online", addr);
+        handle_datagram(
+            &shared,
+            &reserved_topics("myrelay/"),
+            &Backlog::new(MAX_IN_FLIGHT_PUBLISHES),
+            b"retain home/status online",
+            addr,
+        );
 
         // The publish is spawned, so give it a moment to land.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let line = loop {
             let found = RECORDED
                 .lock()
@@ -1630,13 +1788,19 @@ mod tests {
             }
         };
 
-        assert!(line.starts_with("WARN "), "must be visible by default: {line}");
+        assert!(
+            line.starts_with("WARN "),
+            "must be visible by default: {line}"
+        );
         for expected in [
             "192.168.1.10:4711",
             "broker not connected",
             "'home/status'='online'",
         ] {
-            assert!(line.contains(expected), "{expected:?} missing from {line:?}");
+            assert!(
+                line.contains(expected),
+                "{expected:?} missing from {line:?}"
+            );
         }
 
         // And exactly once: the loss used to be announced by the publish and
@@ -1648,6 +1812,82 @@ mod tests {
             .filter(|line| line.starts_with("WARN ") && line.contains("home/status"))
             .count();
         assert_eq!(reported, 1, "the loss must be reported once, not twice");
+    }
+
+    // -- topics a datagram may not publish to -------------------------------
+
+    /// A datagram on `config/set` would be a configuration change made with the
+    /// relay's own broker credentials, so every topic the relay listens on or
+    /// owns is refused - and only those exact names.
+    #[test]
+    fn the_relays_own_topics_are_refused() {
+        let reserved = reserved_topics("myrelay/");
+        for topic in [
+            "myrelay/config/set",
+            "myrelay/config/add",
+            "myrelay/config/remove",
+            "myrelay/config/update",
+            "myrelay/config/restart",
+            "myrelay/config/get",
+            "myrelay/config/response",
+            "myrelay/miniserverevent/startup",
+            "myrelay/status",
+        ] {
+            assert!(
+                topic_refusal(topic, &reserved).is_some(),
+                "{topic} got through"
+            );
+        }
+        // The prefix alone is not reserved: the Miniserver may publish its own
+        // data under it.
+        for topic in [
+            "myrelay/temperature",
+            "myrelay/config/setpoint",
+            "other/config/set",
+        ] {
+            assert_eq!(topic_refusal(topic, &reserved), None, "{topic} was refused");
+        }
+    }
+
+    /// A wildcard or NUL in a PUBLISH topic makes the broker drop the session.
+    #[test]
+    fn topics_the_broker_would_disconnect_over_are_refused() {
+        let reserved = reserved_topics("myrelay/");
+        for topic in ["home/#", "home/+/light", "#", "home/\0light"] {
+            assert!(
+                topic_refusal(topic, &reserved).is_some(),
+                "{topic:?} got through"
+            );
+        }
+    }
+
+    /// The parse puts spaces in a topic and the check runs on what was parsed,
+    /// so the refusal holds for the full datagram, retain included.
+    #[test]
+    fn a_datagram_aimed_at_a_control_topic_is_refused_after_parsing() {
+        let reserved = reserved_topics("myrelay/");
+        for datagram in [
+            r#"publish myrelay/config/set {"ack_timeout": 9}"#,
+            "retain myrelay/config/restart now",
+            "myrelay/config/update x",
+        ] {
+            let parsed = parse_udp_message(datagram).expect("a valid datagram");
+            assert!(
+                topic_refusal(&parsed.topic, &reserved).is_some(),
+                "{datagram} got through"
+            );
+        }
+    }
+
+    /// The listener the relay builds carries the reserved set for its own
+    /// `base_topic`, not a default one.
+    #[test]
+    fn the_listener_reserves_the_configured_base_topic() {
+        let mut config = AppConfig::default();
+        config.general.base_topic = "house/relay/".to_owned();
+        let server = UdpServer::build(&config, Arc::new(MqttShared::new()));
+        assert!(server.reserved.contains("house/relay/config/set"));
+        assert!(server.reserved.contains("house/relay/status"));
     }
 
     #[test]
@@ -1683,7 +1923,7 @@ mod tests {
     }
 
     fn listener(port: u16) -> UdpServer {
-        let mut config = crate::config::AppConfig::default();
+        let mut config = AppConfig::default();
         config.udp.udp_in_port = i64::from(port);
         // No filtering and a numeric address: nothing here should depend on a
         // name resolving.
@@ -1712,11 +1952,16 @@ mod tests {
         start_with(server.start_params()).await.expect("bound");
         stop_with(server.signal_stop()).await;
 
-        start_with(server.start_params()).await.expect("bound again");
+        start_with(server.start_params())
+            .await
+            .expect("bound again");
         // The failure this guards against is the loop ending on its own right
         // after the bind, so give it the chance to before looking.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(port_is_taken(port), "the second run ended on a stale permit");
+        assert!(
+            port_is_taken(port),
+            "the second run ended on a stale permit"
+        );
 
         stop_with(server.signal_stop()).await;
     }
@@ -1747,9 +1992,7 @@ mod tests {
         let port = free_port();
         let _squatter = std::net::UdpSocket::bind(("0.0.0.0", port)).expect("the port");
 
-        let error = start_with(listener(port).start_params())
-            .await
-            .unwrap_err();
+        let error = start_with(listener(port).start_params()).await.unwrap_err();
         assert!(error.to_string().contains("cannot bind"), "{error}");
     }
 }

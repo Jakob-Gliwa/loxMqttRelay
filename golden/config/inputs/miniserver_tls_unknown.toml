@@ -1,0 +1,3 @@
+[miniserver]
+miniserver_tls = "strict"
+miniserver_cert_sha256 = "abc"

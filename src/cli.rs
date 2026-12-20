@@ -65,7 +65,10 @@ mod tests {
             ("CRITICAL", LevelFilter::Error),
         ] {
             let args = Args::parse_from(["loxmqttrelay", "--log-level", text]);
-            assert_eq!(LevelFilter::from(args.log_level.expect("a level")), expected);
+            assert_eq!(
+                LevelFilter::from(args.log_level.expect("a level")),
+                expected
+            );
         }
     }
 

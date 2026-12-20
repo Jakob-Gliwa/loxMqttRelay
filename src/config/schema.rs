@@ -6,7 +6,7 @@
 //! remote update may touch it at all.
 //!
 //! It exists because field names are addressed *flat*. A `config/set` payload
-//! names `cache_size`, not `general.cache_size`, so something has to map a bare
+//! names `ack_timeout`, not `broker.ack_timeout`, so something has to map a bare
 //! name onto a section. Rust cannot walk its own structs to build that map, so
 //! it is written down here - and [`super::tests`] asserts the table and the
 //! structs still agree, which is the part that would otherwise drift.
@@ -91,13 +91,30 @@ impl FieldKind {
     }
 }
 
+/// Fields earlier releases had and this one dropped, with what became of them.
+///
+/// Still found in files written by those releases, and possibly in automations
+/// that send a whole configuration over MQTT. Neither should stop working over
+/// a setting that no longer does anything, so both get a warning instead of
+/// the refusal an unknown name earns.
+pub(crate) const RETIRED_FIELDS: &[(&str, &str)] = &[(
+    "cache_size",
+    "the caches it sized were no longer used for anything",
+)];
+
+/// Why `name` is no longer a field, if it used to be one.
+pub(crate) fn retired(name: &str) -> Option<&'static str> {
+    RETIRED_FIELDS
+        .iter()
+        .find(|(retired, _)| *retired == name)
+        .map(|(_, why)| *why)
+}
+
 /// Something that has to be true of a value whose type already fits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Check {
     /// 1..=65535.
     Port,
-    /// `cache_size`, which may be zero but not negative.
-    NonNegative,
     /// `ack_timeout`, in seconds: 1..=300.
     AckTimeout,
     /// One of the five level names, in any case.
@@ -108,7 +125,29 @@ pub(crate) enum Check {
     NonBlankTopic,
     /// Every entry compiles, and none of them is empty.
     RegexList,
+    /// A Miniserver serial: twelve hex digits, `:` and `-` ignored; empty for
+    /// none.
+    Serial,
+    /// One of [`MINISERVER_TLS_MODES`].
+    MiniserverTls,
+    /// A SHA-256 fingerprint: 64 hex digits, `:` ignored; empty for none.
+    Sha256,
 }
+
+/// `miniserver_tls` as the relay compares it: trimmed and lower-cased.
+pub(crate) fn normalize_tls_mode(text: &str) -> String {
+    crate::util::strip_space(text).to_ascii_lowercase()
+}
+
+/// How the Miniserver connection is secured; see `miniserver::endpoint`.
+pub(crate) const MINISERVER_TLS_MODES: [&str; 6] = [
+    "auto",
+    "loxonecloud",
+    "loxonecloud-offline",
+    "webpki",
+    "pinned",
+    "off",
+];
 
 /// One field, and everything about it that is not its value.
 #[derive(Clone, Copy, Debug)]
@@ -119,9 +158,14 @@ pub(crate) struct FieldSpec {
     pub(crate) checks: &'static [Check],
     /// Refused over MQTT.
     ///
-    /// Validation cannot catch these: another host is a perfectly valid value,
-    /// and after the restart an update triggers the relay would authenticate
-    /// there with the configured credentials.
+    /// Validation cannot catch these: every value they take is a valid one.
+    /// Two groups. Endpoints and credentials, because after the restart an
+    /// update triggers the relay would authenticate somewhere else with the
+    /// configured credentials. And the fields that decide who may reach the
+    /// Miniserver at all - the whitelist, whether it is synced, and the UDP
+    /// sender filter - because loosening them over MQTT would let anyone who
+    /// can publish to the control topic, or get one datagram past the filter,
+    /// widen their own access to every input the Miniserver user can reach.
     pub(crate) protected: bool,
 }
 
@@ -140,13 +184,6 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         section: ConfigSection::General,
         kind: FieldKind::Str,
         checks: &[Check::NonBlankTopic],
-        protected: false,
-    },
-    FieldSpec {
-        name: "cache_size",
-        section: ConfigSection::General,
-        kind: FieldKind::Int,
-        checks: &[Check::NonNegative],
         protected: false,
     },
     // -- broker -------------------------------------------------------------
@@ -192,6 +229,43 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         checks: &[Check::AckTimeout],
         protected: false,
     },
+    // TLS. Protected: switching it off, or trusting another CA, over MQTT
+    // would hand the broker credentials to whoever can then intercept them.
+    FieldSpec {
+        name: "tls",
+        section: ConfigSection::Broker,
+        kind: FieldKind::Bool,
+        checks: &[],
+        protected: true,
+    },
+    FieldSpec {
+        name: "tls_ca_file",
+        section: ConfigSection::Broker,
+        kind: FieldKind::OptStr,
+        checks: &[],
+        protected: true,
+    },
+    FieldSpec {
+        name: "tls_server_name",
+        section: ConfigSection::Broker,
+        kind: FieldKind::OptStr,
+        checks: &[],
+        protected: true,
+    },
+    FieldSpec {
+        name: "tls_client_cert",
+        section: ConfigSection::Broker,
+        kind: FieldKind::OptStr,
+        checks: &[],
+        protected: true,
+    },
+    FieldSpec {
+        name: "tls_client_key",
+        section: ConfigSection::Broker,
+        kind: FieldKind::OptStr,
+        checks: &[],
+        protected: true,
+    },
     // -- miniserver ---------------------------------------------------------
     FieldSpec {
         name: "miniserver_ip",
@@ -205,6 +279,27 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         section: ConfigSection::Miniserver,
         kind: FieldKind::Int,
         checks: &[Check::Port],
+        protected: true,
+    },
+    FieldSpec {
+        name: "miniserver_tls",
+        section: ConfigSection::Miniserver,
+        kind: FieldKind::Str,
+        checks: &[Check::MiniserverTls],
+        protected: true,
+    },
+    FieldSpec {
+        name: "miniserver_serial",
+        section: ConfigSection::Miniserver,
+        kind: FieldKind::OptStr,
+        checks: &[Check::Serial],
+        protected: true,
+    },
+    FieldSpec {
+        name: "miniserver_cert_sha256",
+        section: ConfigSection::Miniserver,
+        kind: FieldKind::OptStr,
+        checks: &[Check::Sha256],
         protected: true,
     },
     FieldSpec {
@@ -226,7 +321,7 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         section: ConfigSection::Miniserver,
         kind: FieldKind::Bool,
         checks: &[],
-        protected: false,
+        protected: true,
     },
     // -- topics -------------------------------------------------------------
     FieldSpec {
@@ -248,7 +343,7 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         section: ConfigSection::Topics,
         kind: FieldKind::StrSet,
         checks: &[],
-        protected: false,
+        protected: true,
     },
     FieldSpec {
         name: "do_not_forward",
@@ -285,14 +380,14 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         section: ConfigSection::Udp,
         kind: FieldKind::Bool,
         checks: &[],
-        protected: false,
+        protected: true,
     },
     FieldSpec {
         name: "udp_allowed_sources",
         section: ConfigSection::Udp,
         kind: FieldKind::StrList,
         checks: &[],
-        protected: false,
+        protected: true,
     },
 ];
 

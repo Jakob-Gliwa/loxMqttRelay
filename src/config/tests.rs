@@ -1,7 +1,7 @@
 //! The config module, checked against `golden/config/`.
 //!
-//! That directory is the specification: 40 documents and 41 control-topic
-//! updates, each paired with exactly what the relay does with it. It is data
+//! That directory is the specification: documents and control-topic updates,
+//! each paired with exactly what the relay does with it. It is data
 //! rather than assertions because what is being pinned is a few hundred error
 //! strings, their order and the exact bytes of two output formats - all of
 //! which are easier to read and extend as files. See the README there.
@@ -14,10 +14,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::schema::{ConfigSection, FieldKind, FIELDS, field, fields_of};
+use super::schema::{ConfigSection, FIELDS, FieldKind, field, fields_of};
 use super::update::ListMode;
-use super::value::{CfgValue, parse_json, parse_toml};
 use super::validate::validate_document;
+use super::value::{CfgValue, parse_json, parse_toml};
 use super::{AppConfig, ConfigStore};
 
 /// Where the expectations live. See the README there.
@@ -106,7 +106,7 @@ fn expected_problems(text: &str) -> Vec<String> {
 /// is what catches a field added to one and not the other.
 #[test]
 fn the_field_table_matches_the_model() {
-    assert_eq!(FIELDS.len(), 23, "23 fields across six sections");
+    assert_eq!(FIELDS.len(), 30, "30 fields across six sections");
 
     // Every section is represented, and the table is grouped by section in the
     // order the file is written.
@@ -134,7 +134,7 @@ fn no_field_name_is_shared_between_sections() {
 
 /// Every field can be read and written by name.
 ///
-/// `get_field` and `set_field` are two hand-written matches over the same 23
+/// `get_field` and `set_field` are two hand-written matches over the same 31
 /// names, and a field missing from either would otherwise fail silently: a
 /// `config/set` that appears to work and changes nothing.
 #[test]
@@ -160,7 +160,8 @@ fn every_field_round_trips() {
             spec.name
         );
         assert_ne!(
-            config, AppConfig::default(),
+            config,
+            AppConfig::default(),
             "'{}' was written but nothing changed",
             spec.name
         );
@@ -175,7 +176,10 @@ fn the_defaults_are_what_the_file_says() {
     assert_eq!(saved, expected, "an empty file is the explicit defaults");
 
     let store = ConfigStore::new("unused.toml", AppConfig::default());
-    assert_eq!(String::from_utf8(store.safe_json()).unwrap(), read_spec("empty.safe.json").trim_end());
+    assert_eq!(
+        String::from_utf8(store.safe_json()).unwrap(),
+        read_spec("empty.safe.json").trim_end()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -327,7 +331,10 @@ fn every_update_is_applied_or_refused_as_specified() {
                 "{case}: the golden was expected to succeed"
             );
             let message = outcome.expect_err("the pattern should now be refused").0;
-            assert!(message.contains("has an invalid pattern"), "{case}: {message}");
+            assert!(
+                message.contains("has an invalid pattern"),
+                "{case}: {message}"
+            );
             let _ = fs::remove_dir_all(&dir);
             seen += 1;
             continue;
@@ -418,6 +425,230 @@ fn a_local_section_update_is_not_subject_to_the_remote_rules() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A learned serial goes to disk at once, and only into an empty field: one
+/// that is configured is what the certificate was checked against, and nothing
+/// learned may replace it.
+#[test]
+fn a_learned_serial_is_saved_once_and_never_replaces_one() {
+    let dir = tempdir("learned-serial");
+    let file = dir.join("config.toml");
+    let mut config = AppConfig::default();
+    // How the file spells "unset".
+    config.miniserver.miniserver_serial = Some(String::new());
+    let store = ConfigStore::new(&file, config);
+
+    assert!(store.remember_miniserver_serial("504F94A00001"));
+    let saved = fs::read_to_string(&file).expect("written");
+    assert!(
+        saved.contains("miniserver_serial = \"504F94A00001\""),
+        "{saved}"
+    );
+
+    assert!(!store.remember_miniserver_serial("504F94FFFFFF"));
+    assert_eq!(store.snapshot().miniserver.serial(), Some("504F94A00001"));
+    assert_eq!(fs::read_to_string(&file).expect("written"), saved);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The verified key follows the certificate under the Loxone Cloud modes, is
+/// written only when it changes, and never touches the operator's own pin.
+#[test]
+fn a_verified_key_is_saved_when_it_changes_but_never_over_a_pin() {
+    let dir = tempdir("verified-key");
+    let file = dir.join("config.toml");
+    let first = "ab".repeat(32);
+    let renewed = "cd".repeat(32);
+    let store = ConfigStore::new(&file, AppConfig::default());
+
+    assert!(store.remember_miniserver_key(&first));
+    let saved = fs::read_to_string(&file).expect("written");
+    assert!(saved.contains(&format!("miniserver_cert_sha256 = \"{first}\"")));
+    // The same key again, however it is spelled, is not a change.
+    assert!(!store.remember_miniserver_key(&first.to_uppercase()));
+    assert_eq!(fs::read_to_string(&file).expect("written"), saved);
+    // A renewal that brought a new key replaces it.
+    assert!(store.remember_miniserver_key(&renewed));
+    assert_eq!(
+        store.snapshot().miniserver.cert_sha256(),
+        Some(renewed.as_str())
+    );
+
+    let mut pinned = AppConfig::default();
+    pinned.miniserver.miniserver_tls = "pinned".to_owned();
+    pinned.miniserver.miniserver_cert_sha256 = Some(first.clone());
+    let store = ConfigStore::new(&file, pinned);
+    assert!(!store.remember_miniserver_key(&renewed));
+    assert_eq!(
+        store.snapshot().miniserver.cert_sha256(),
+        Some(first.as_str())
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A save edits the operator's file instead of replacing it: comments, blank
+/// lines, quoting and unknown keys stay, a changed value keeps its comment, and
+/// a field the file lacks is added to its section.
+#[test]
+fn a_save_keeps_comments_and_layout() {
+    let dir = tempdir("keeps-comments");
+    let file = dir.join("config.toml");
+    let written = "\
+# Relay at home
+
+[general]
+log_level = 'INFO'   # literal quoting, unchanged
+base_topic = \"home/\"
+cache_size = 100000
+legacy_option = true  # unknown to the relay
+
+[broker]
+# the broker on the NAS
+host = \"10.0.0.2\"
+port = 1883
+
+[miniserver]
+miniserver_ip = \"10.0.0.3\"
+miniserver_port = 443   # TLS
+miniserver_tls = \"loxonecloud\"
+miniserver_serial = \"\"  # learned on first connect
+
+[topics]
+subscriptions = [
+    \"a/#\",  # first
+    \"b/#\",
+]
+";
+    fs::write(&file, written).expect("written");
+    let store = ConfigStore::load(&file).expect("loads");
+
+    // A learned value touches its own line and nothing else.
+    assert!(store.remember_miniserver_serial("504F94A00001"));
+    let learned = fs::read_to_string(&file).expect("saved");
+    assert_eq!(
+        learned,
+        written.replace(
+            "miniserver_serial = \"\"  # learned on first connect",
+            "miniserver_serial = \"504F94A00001\"  # learned on first connect"
+        )
+    );
+
+    // A full save, as after config/set, fills in what the file lacks.
+    store.save();
+    let saved = fs::read_to_string(&file).expect("saved");
+
+    for kept in [
+        "# Relay at home\n",
+        "log_level = 'INFO'   # literal quoting, unchanged\n",
+        "legacy_option = true  # unknown to the relay\n",
+        "# the broker on the NAS\nhost = \"10.0.0.2\"\n",
+        "miniserver_port = 443   # TLS\n",
+        "    \"a/#\",  # first\n",
+    ] {
+        assert!(saved.contains(kept), "lost {kept:?} in:\n{saved}");
+    }
+    assert!(
+        saved.contains("miniserver_serial = \"504F94A00001\"  # learned on first connect\n"),
+        "{saved}"
+    );
+    // Fields the file did not have land in their own section.
+    let miniserver = &saved[saved.find("[miniserver]").unwrap()..saved.find("[topics]").unwrap()];
+    assert!(
+        miniserver.contains("miniserver_cert_sha256 = \"\""),
+        "{saved}"
+    );
+    assert!(saved.contains("[udp]"), "{saved}");
+    // And the result still loads to the same configuration.
+    let again = ConfigStore::load(&file).expect("still loads");
+    assert_eq!(again.snapshot().miniserver.serial(), Some("504F94A00001"));
+    assert_eq!(again.snapshot().topics.subscriptions, ["a/#", "b/#"]);
+
+    // Saving what is already there changes nothing at all.
+    again.save();
+    assert_eq!(fs::read_to_string(&file).expect("saved"), saved);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A save replaces the file whole, through a temporary file renamed over it,
+/// and keeps its mode: the file holds passwords, and an operator who narrowed
+/// it to 0600 must not find it widened by the umask.
+#[cfg(unix)]
+#[test]
+fn a_save_replaces_the_file_and_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir("replace-keeps-mode");
+    let file = dir.join("config.toml");
+    let store = ConfigStore::new(&file, AppConfig::default());
+    store.save();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    assert!(store.remember_miniserver_serial("504F94A00001"));
+    assert_eq!(
+        fs::metadata(&file).expect("stat").permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        fs::read_to_string(&file)
+            .expect("read")
+            .contains("miniserver_serial = \"504F94A00001\"")
+    );
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .expect("list")
+        .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| name != "config.toml")
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// What the relay learns is written into the file as it is now: a value the
+/// operator changed by hand since the start stays, and a symlinked file is
+/// replaced at its target.
+#[cfg(unix)]
+#[test]
+fn a_learned_value_leaves_hand_edits_and_links_alone() {
+    let dir = tempdir("learned-leaves-edits");
+    let real = dir.join("real.toml");
+    let link = dir.join("config.toml");
+    let store = ConfigStore::new(&real, AppConfig::default());
+    store.save();
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let store = ConfigStore::load(&link).expect("loads");
+
+    let edited = fs::read_to_string(&real)
+        .expect("read")
+        .replace("ack_timeout = 5", "ack_timeout = 9");
+    fs::write(&real, edited).expect("hand edit");
+
+    assert!(store.remember_miniserver_serial("504F94A00001"));
+    let saved = fs::read_to_string(&real).expect("read");
+    assert!(saved.contains("ack_timeout = 9"), "{saved}");
+    assert!(
+        saved.contains("miniserver_serial = \"504F94A00001\""),
+        "{saved}"
+    );
+    assert!(
+        fs::symlink_metadata(&link)
+            .expect("stat")
+            .file_type()
+            .is_symlink()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A file that no longer parses is written from scratch, as before.
+#[test]
+fn a_broken_file_is_rewritten_whole() {
+    let dir = tempdir("broken-file");
+    let file = dir.join("config.toml");
+    let store = ConfigStore::new(&file, AppConfig::default());
+    fs::write(&file, "[general\n").expect("written");
+    store.save();
+    let saved = fs::read_to_string(&file).expect("saved");
+    assert!(saved.starts_with("[general]\nlog_level = "), "{saved}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A refused batch changes nothing at all, not even the fields before the bad
 /// one.
 #[test]
@@ -431,14 +662,14 @@ fn a_refused_batch_leaves_the_file_alone() {
     let error = store
         .update_fields(
             &[
-                ("cache_size".to_owned(), CfgValue::Int(7)),
+                ("ack_timeout".to_owned(), CfgValue::Int(7)),
                 ("udp_in_port".to_owned(), CfgValue::Int(0)),
             ],
             ListMode::Set,
         )
         .expect_err("refused");
     assert!(error.to_string().contains("must be between 1 and 65535"));
-    assert_eq!(store.snapshot().general.cache_size, 100_000);
+    assert_eq!(store.snapshot().broker.ack_timeout, 5);
     assert_eq!(fs::read_to_string(&file).expect("written"), before);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -494,8 +725,8 @@ fn load_refuses_exactly_the_documents_with_problems() {
         let file = dir.join("config.toml");
         fs::write(&file, read_spec(&format!("inputs/{name}.toml"))).expect("seed");
 
-        let refused = !listed_problems(&name).is_empty()
-            || EXPECTED_TO_BE_REFUSED.contains(&name.as_str());
+        let refused =
+            !listed_problems(&name).is_empty() || EXPECTED_TO_BE_REFUSED.contains(&name.as_str());
         match ConfigStore::load(&file) {
             Ok(store) => {
                 assert!(!refused, "{name}: should have been refused");
@@ -537,7 +768,7 @@ fn a_config_that_cannot_be_written_keeps_its_permissions() {
 
     store
         .update_fields(
-            &[("cache_size".to_owned(), CfgValue::Int(4242))],
+            &[("ack_timeout".to_owned(), CfgValue::Int(42))],
             ListMode::Set,
         )
         .expect("the update itself is usable");
@@ -554,7 +785,7 @@ fn a_config_that_cannot_be_written_keeps_its_permissions() {
     );
     // The relay keeps running with the value it was given; only the file is
     // stale, which is what the second error message says.
-    assert_eq!(store.snapshot().general.cache_size, 4242);
+    assert_eq!(store.snapshot().broker.ack_timeout, 42);
 
     let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o644));
     let _ = fs::remove_dir_all(&dir);
@@ -612,7 +843,10 @@ fn a_section_update_merges_in_every_mode() {
 
     store.update_section(
         ConfigSection::Topics,
-        &[("subscriptions".to_owned(), CfgValue::from_strings(["a/#", "b/#"]))],
+        &[(
+            "subscriptions".to_owned(),
+            CfgValue::from_strings(["a/#", "b/#"]),
+        )],
         ListMode::Set,
     );
     assert_eq!(store.snapshot().topics.subscriptions, ["a/#", "b/#"]);
@@ -620,7 +854,10 @@ fn a_section_update_merges_in_every_mode() {
     // `add` appends and dedupes, keeping first-seen order.
     store.update_section(
         ConfigSection::Topics,
-        &[("subscriptions".to_owned(), CfgValue::from_strings(["b/#", "c/#"]))],
+        &[(
+            "subscriptions".to_owned(),
+            CfgValue::from_strings(["b/#", "c/#"]),
+        )],
         ListMode::Add,
     );
     assert_eq!(store.snapshot().topics.subscriptions, ["a/#", "b/#", "c/#"]);
@@ -635,7 +872,10 @@ fn a_section_update_merges_in_every_mode() {
     // A set stays sorted whatever order it is merged in.
     store.update_section(
         ConfigSection::Topics,
-        &[("topic_whitelist".to_owned(), CfgValue::from_strings(["zulu", "alpha"]))],
+        &[(
+            "topic_whitelist".to_owned(),
+            CfgValue::from_strings(["zulu", "alpha"]),
+        )],
         ListMode::Add,
     );
     assert_eq!(
@@ -657,7 +897,10 @@ fn the_store_survives_concurrent_use() {
     use std::thread;
 
     let dir = tempdir("concurrent");
-    let store = Arc::new(ConfigStore::new(dir.join("config.toml"), AppConfig::default()));
+    let store = Arc::new(ConfigStore::new(
+        dir.join("config.toml"),
+        AppConfig::default(),
+    ));
 
     let writers: Vec<_> = (0..8)
         .map(|i| {

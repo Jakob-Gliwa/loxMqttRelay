@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use base64::{Engine, engine::general_purpose};
 use log::{debug, error, info, warn};
-use lru::LruCache;
 use regex::{Regex, RegexSet};
 
 use crate::egress::Egress;
@@ -102,7 +101,7 @@ impl MqttTopics {
     }
 }
 
-/// A control topic, identified without taking the GIL.
+/// A control topic, identified from the topic name alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControlTopic {
     MiniserverStartup,
@@ -115,7 +114,7 @@ pub(crate) enum ControlTopic {
 }
 
 impl ControlTopic {
-    /// The mode `AppConfig.update_fields` is called with, for the three topics
+    /// The mode `ConfigStore::update_fields` is called with, for the three topics
     /// that carry a payload.
     pub(crate) fn update_mode(self) -> Option<&'static str> {
         match self {
@@ -208,7 +207,6 @@ pub(crate) struct CoreConfig {
     /// on the Miniserver's virtual inputs as the only allowed targets, so an
     /// empty list must not fall open to "forward everything".
     pub(crate) whitelist_required: bool,
-    pub(crate) cache_size: usize,
     pub(crate) expand_json: bool,
     pub(crate) convert_booleans: bool,
 }
@@ -256,12 +254,6 @@ pub(crate) struct Core<E: Egress> {
     topic_whitelist: ArcSwap<HashSet<String>>,
     // Immutable for the life of the process: a config change re-execs.
     whitelist_required: bool,
-    /// Sized from `general.cache_size`, and read only by the reference helpers
-    /// below - see the note there.
-    #[allow(dead_code, reason = "read by the reference helpers, not by the message path")]
-    convert_bool_cache: Mutex<LruCache<String, String>>,
-    #[allow(dead_code, reason = "read by the reference helpers, not by the message path")]
-    normalize_topic_cache: Mutex<LruCache<String, String>>,
     // Learned JSON layout per topic. Plans bake in the filter verdicts, so every
     // mutation of a filter or the whitelist has to drop them.
     shape_cache: Mutex<ShapeStore>,
@@ -282,9 +274,6 @@ impl<E: Egress> Core<E> {
         // else installs it later, and a topic that leaks once is already on a
         // miniserver input.
         let do_not_forward = compile_filters("do_not_forward", &config.do_not_forward)?;
-
-        let cache_size = std::num::NonZeroUsize::new(config.cache_size)
-            .unwrap_or_else(|| std::num::NonZeroUsize::new(64).expect("non-zero fallback"));
 
         info!(
             "Processing configuration: expand_json={}, convert_booleans={}, do_not_forward={} \
@@ -308,26 +297,12 @@ impl<E: Egress> Core<E> {
             do_not_forward: ArcSwapOption::from(do_not_forward.map(Arc::new)),
             topic_whitelist: ArcSwap::from_pointee(config.topic_whitelist),
             whitelist_required: config.whitelist_required,
-            convert_bool_cache: Mutex::new(LruCache::new(cache_size)),
-            normalize_topic_cache: Mutex::new(LruCache::new(cache_size)),
             shape_cache: Mutex::new(ShapeStore::new()),
             shape_cache_enabled: AtomicBool::new(true),
             topics: config.topics,
             expand_json: config.expand_json,
             convert_booleans: config.convert_booleans,
         })
-    }
-
-    /// What the core was built with, and the levers a test pulls on it.
-    ///
-    /// Nothing on the message path calls these. They are here because the
-    /// alternative is tests that reach into private fields, and because the
-    /// configuration is immutable for the process lifetime - a config change
-    /// re-execs - so `update_*` has exactly one production caller between them:
-    /// the whitelist sync, through `update_topic_whitelist`.
-    #[allow(dead_code, reason = "the readable surface of state the message path reaches inline")]
-    pub(crate) fn convert_booleans(&self) -> bool {
-        self.convert_booleans
     }
 
     /// Which control topic this is, or `None` for the data path.
@@ -358,27 +333,6 @@ impl<E: Egress> Core<E> {
 
     // -- configuration ------------------------------------------------------
 
-    #[allow(dead_code, reason = "a config change re-execs, so only the whitelist changes at runtime")]
-    pub(crate) fn update_subscription_filters(
-        &self,
-        filters: Vec<String>,
-    ) -> Result<(), FilterError> {
-        debug!("Updating subscription filters: {filters:?}");
-        let compiled = compile_filters("subscription_filters", &filters)?;
-        self.subscription_filters.store(compiled.map(Arc::new));
-        self.invalidate_shapes();
-        Ok(())
-    }
-
-    #[allow(dead_code, reason = "a config change re-execs, so only the whitelist changes at runtime")]
-    pub(crate) fn update_do_not_forward(&self, filters: Vec<String>) -> Result<(), FilterError> {
-        debug!("Updating do_not_forward filters: {filters:?}");
-        let compiled = compile_filters("do_not_forward", &filters)?;
-        self.do_not_forward.store(compiled.map(Arc::new));
-        self.invalidate_shapes();
-        Ok(())
-    }
-
     pub(crate) fn update_topic_whitelist(&self, whitelist: Vec<String>) {
         let set: HashSet<String> = whitelist.into_iter().collect();
         debug!("Updating topic whitelist: {set:?}");
@@ -386,7 +340,6 @@ impl<E: Egress> Core<E> {
         self.invalidate_shapes();
     }
 
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
     pub(crate) fn subscription_filters(&self) -> Vec<String> {
         self.subscription_filters
             .load()
@@ -395,7 +348,6 @@ impl<E: Egress> Core<E> {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
     pub(crate) fn do_not_forward_patterns(&self) -> Vec<String> {
         self.do_not_forward
             .load()
@@ -404,36 +356,12 @@ impl<E: Egress> Core<E> {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
-    pub(crate) fn topic_whitelist(&self) -> HashSet<String> {
-        self.topic_whitelist.load().as_ref().clone()
-    }
-
     /// Plans cache the verdict of every filter, so a filter change voids them.
     ///
     /// A poisoned lock must not skip this: a plan that survives a filter change
     /// keeps forwarding what the new filter was meant to hold back.
     fn invalidate_shapes(&self) {
         lock_recover(&self.shape_cache).clear();
-    }
-
-    /// Route every message through the DOM path, bypassing learned plans.
-    ///
-    /// Cached plans are left in place: they stay valid (a filter change clears
-    /// them anyway), so switching back does not force a relearn.
-#[allow(dead_code, reason = "the kill switch the differential suite flips to compare both routes")]
-    pub(crate) fn set_shape_cache_enabled(&self, enabled: bool) {
-        debug!(
-            "Shape cache {}",
-            if enabled { "enabled" } else { "disabled" }
-        );
-        self.shape_cache_enabled.store(enabled, Ordering::Relaxed);
-    }
-
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
-    pub(crate) fn shape_stats(&self) -> (usize, u64) {
-        let store = lock_recover(&self.shape_cache);
-        (store.plan_count(), store.learns)
     }
 
     pub(crate) fn shape_metrics(&self) -> ShapeMetrics {
@@ -449,43 +377,6 @@ impl<E: Egress> Core<E> {
         }
     }
 
-    // -- the cached single-topic helpers ------------------------------------
-    //
-    // NOTE: neither flattening route goes through these any more - both use the
-    // uncached functions in `flatten`, which reach the same answers without a
-    // lock. What is left is their role as the second, independent
-    // implementation that the pinning tests diff the shared ones against, plus
-    // `is_in_whitelist`, which is the readable form of a check the message path
-    // does inline against an already-normalized name.
-    //
-    // That leaves `general.cache_size` sizing two caches nothing on the hot path
-    // reads. Removing them would make the setting a no-op and removing the
-    // setting is a config change, so both are left alone here and flagged.
-
-    /// The Miniserver input name for a topic.
-    ///
-    /// The cache pays off here because callers ask about the same handful of
-    /// subscribed topics repeatedly. The flattening routes do not: every leaf
-    /// they normalize is a freshly built `topic/key`, so they use
-    /// [`flatten::normalize_topic_str`] and this stays the reference a
-    /// normalization test pins them against.
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
-    pub(crate) fn normalize_topic(&self, topic: &str) -> String {
-        let mut cache = lock_recover(&self.normalize_topic_cache);
-        if let Some(cached) = cache.get(topic) {
-            return cached.clone();
-        }
-        let normalized = flatten::normalize_topic_str(topic);
-        cache.put(topic.to_string(), normalized.clone());
-        normalized
-    }
-
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
-    pub(crate) fn is_in_whitelist(&self, topic: &str) -> bool {
-        let normalized = self.normalize_topic(topic);
-        self.topic_whitelist.load().contains(&normalized)
-    }
-
     /// Whether a normalized Miniserver input name may leave.
     ///
     /// Empty whitelist + `whitelist_required` (sync on) is fail-closed. Empty
@@ -496,32 +387,6 @@ impl<E: Egress> Core<E> {
             return !self.whitelist_required;
         }
         whitelist.contains(normalized)
-    }
-
-    /// The keyword mapping itself, always applied.
-    ///
-    /// Neither flattening route goes through here any more - both use
-    /// [`flatten::convert_bool_value`], which reaches the same answer without a
-    /// cache. This is the second, independent implementation that the pinning
-    /// test diffs the shared one against over the whole keyword table, which is
-    /// what keeps the mapping pinned once the two routes no longer disagree by
-    /// construction.
-    #[allow(dead_code, reason = "the reference implementation the pinning tests diff against")]
-    pub(crate) fn convert_boolean(&self, val: &str) -> String {
-        let mut cache = lock_recover(&self.convert_bool_cache);
-        if let Some(cached) = cache.get(val) {
-            return cached.clone();
-        }
-        if val.is_empty() {
-            return val.to_string();
-        }
-        let normalized = val.trim().to_lowercase();
-        let mapped = match flatten::convert_boolean_str(&normalized) {
-            Some(mapped) => mapped.to_string(),
-            None => val.to_string(),
-        };
-        cache.put(val.to_string(), mapped.clone());
-        mapped
     }
 
     // -- the data path ------------------------------------------------------
@@ -568,7 +433,10 @@ impl<E: Egress> Core<E> {
             if let Some(filters) = filters.as_ref()
                 && filters.is_match(topic)
             {
-                debug!("Topic '{}' filtered by subscription filter", loggable(topic));
+                debug!(
+                    "Topic '{}' filtered by subscription filter",
+                    loggable(topic)
+                );
                 return;
             }
         }
@@ -707,6 +575,15 @@ impl<E: Egress> Core<E> {
             let Some(item) = slot else {
                 continue;
             };
+            if let Some(reason) = command_refusal(&item.normalized, &item.value) {
+                error!(
+                    "Not sending {} (as {})={} to the Miniserver: {reason}",
+                    loggable(&item.topic),
+                    loggable(&item.normalized),
+                    loggable(&item.value)
+                );
+                continue;
+            }
             let Err(error) = self.egress.send(&item.normalized, &item.value).await else {
                 continue;
             };
@@ -729,6 +606,42 @@ impl<E: Egress> Core<E> {
             );
         }
     }
+}
+
+/// Why a value must not go out as `jdev/sps/io/{name}/{value}`, if it must not.
+///
+/// The websocket client builds that command by plain formatting, so a `/` in
+/// either part would add path segments of its own: a value of `1/pulse` turns
+/// a write to one input into a different command on the same block. The
+/// normalized name never contains one - [`flatten::normalize_topic_str`] maps
+/// `/` to `_` - but it is checked anyway, because this is the last place
+/// before the wire and costs one scan of a short string.
+///
+/// The one exception is the `[base64:...]` wrapper [`decode_payload`] makes of
+/// a binary payload. Standard Base64 uses `/` as a digit, and that encoding is
+/// the format the Miniserver side already decodes. It cannot be used to pick a
+/// command: whatever the bytes, the first segment after the name starts with
+/// `[base64:`, which is no command any block knows.
+fn command_refusal(name: &str, value: &str) -> Option<&'static str> {
+    if value.contains('/') && !is_base64_wrapper(value) {
+        Some("a '/' in the value would change the Miniserver command")
+    } else if name.contains('/') {
+        Some("a '/' in the input name would change the Miniserver command")
+    } else {
+        None
+    }
+}
+
+/// Whether a value is exactly what [`decode_payload`] makes of binary data.
+fn is_base64_wrapper(value: &str) -> bool {
+    value
+        .strip_prefix("[base64:")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|digits| {
+            digits
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        })
 }
 
 /// Resolve target topic and filter verdict once, at learn time.
@@ -789,7 +702,6 @@ pub(crate) mod testing {
             topic_whitelist: HashSet::new(),
             // Tests that need the sync-on fail-closed gate set this themselves.
             whitelist_required: false,
-            cache_size: 512,
             expand_json: true,
             convert_booleans: true,
         }
@@ -798,6 +710,52 @@ pub(crate) mod testing {
     /// A core with a recording egress, plans on.
     pub(crate) fn core(config: CoreConfig) -> Arc<Core<RecordingEgress>> {
         Arc::new(Core::new(config, RecordingEgress::new()).expect("valid filters"))
+    }
+
+    /// Levers and readbacks for the tests.
+    ///
+    /// Nothing on the message path calls these. The configuration is immutable
+    /// for the process lifetime - a config change re-execs - so the only
+    /// production caller of an `update_*` is the whitelist sync, through
+    /// `update_topic_whitelist`; the filters can be changed here so a test does
+    /// not have to build a new core to try another one.
+    impl<E: Egress> Core<E> {
+        /// What the core was built with.
+        pub(crate) fn convert_booleans(&self) -> bool {
+            self.convert_booleans
+        }
+
+        pub(crate) fn topic_whitelist(&self) -> HashSet<String> {
+            self.topic_whitelist.load().as_ref().clone()
+        }
+
+        pub(crate) fn update_subscription_filters(
+            &self,
+            filters: Vec<String>,
+        ) -> Result<(), FilterError> {
+            let compiled = compile_filters("subscription_filters", &filters)?;
+            self.subscription_filters.store(compiled.map(Arc::new));
+            self.invalidate_shapes();
+            Ok(())
+        }
+
+        pub(crate) fn update_do_not_forward(
+            &self,
+            filters: Vec<String>,
+        ) -> Result<(), FilterError> {
+            let compiled = compile_filters("do_not_forward", &filters)?;
+            self.do_not_forward.store(compiled.map(Arc::new));
+            self.invalidate_shapes();
+            Ok(())
+        }
+
+        /// Route every message through the DOM path, bypassing learned plans.
+        ///
+        /// The differential suite flips this to compare both routes. Cached
+        /// plans are left in place, so switching back does not force a relearn.
+        pub(crate) fn set_shape_cache_enabled(&self, enabled: bool) {
+            self.shape_cache_enabled.store(enabled, Ordering::Relaxed);
+        }
     }
 
     impl Core<RecordingEgress> {
@@ -818,7 +776,55 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::testing::*;
+
     use super::*;
+
+    /// A `/` in a value would add path segments to `jdev/sps/io/{name}/{value}`,
+    /// so that value stays home - and only that one: the rest of the message
+    /// still goes out. Sent three times so both routes are exercised: the first
+    /// message is learned, the later ones run on the cached plan.
+    #[tokio::test]
+    async fn a_value_with_a_slash_is_not_sent_and_the_rest_is() {
+        let core = core(config());
+        for round in 0..3 {
+            assert_eq!(
+                core.run("dev/x", r#"{"a":"1/pulse","b":2}"#).await,
+                vec![("dev_x_b".to_string(), "2".to_string())],
+                "round {round}"
+            );
+        }
+        // A plain message with a slash in its whole payload is refused as well.
+        assert!(core.run("dev/y", "on/../../reboot").await.is_empty());
+    }
+
+    #[test]
+    fn the_command_check_names_both_parts() {
+        assert!(command_refusal("dev_x", "1/pulse").is_some());
+        assert!(command_refusal("dev/x", "1").is_some());
+        for value in ["1", "on", "22.5", "50%", "a b", ""] {
+            assert_eq!(command_refusal("dev_x", value), None, "{value:?}");
+        }
+    }
+
+    /// Binary payloads go out Base64-encoded, and Base64 has `/` among its
+    /// digits - but only the exact wrapper is let through, not anything that
+    /// merely starts like it.
+    #[test]
+    fn only_the_exact_base64_wrapper_may_carry_a_slash() {
+        assert_eq!(command_refusal("dev_x", "[base64://4=]"), None);
+        assert_eq!(command_refusal("dev_x", "[base64:ab/c+d==]"), None);
+        for value in [
+            "[base64:ab/c] /pulse",
+            "[base64:a b/c]",
+            "[base64:ab/c",
+            "x[base64:/]",
+        ] {
+            assert!(
+                command_refusal("dev_x", value).is_some(),
+                "{value:?} got through"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn json_is_flattened_into_one_value_per_leaf() {
@@ -839,37 +845,6 @@ mod tests {
             core.run("dev/x", "23.5").await,
             vec![("dev_x".to_string(), "23.5".to_string())]
         );
-    }
-
-    /// The two routes are output-identical by design, and this is what keeps
-    /// them that way: the same message through a core with plans and one
-    /// pinned to the DOM route.
-    #[tokio::test]
-    async fn the_plan_and_the_dom_route_agree() {
-        let plan = core(config());
-        let dom = core(config());
-        dom.set_shape_cache_enabled(false);
-
-        let payloads = [
-            r#"{"a":1,"b":"on"}"#,
-            r#"{"a":2,"b":"off"}"#,
-            r#"{"nested":{"deep":[1,2,{"x":"yes"}]}}"#,
-            r#"{"esc":"a\nb"}"#,
-            r#"{"wide":123456789012345678901234567890}"#,
-            "not json at all",
-            r#"{"a":1,"b":"on"}"#,
-        ];
-        for payload in payloads {
-            assert_eq!(
-                plan.run("dev/x", payload).await,
-                dom.run("dev/x", payload).await,
-                "{payload}"
-            );
-        }
-        // The fast path really did engage, or the two would be comparing the
-        // DOM route against itself.
-        assert!(plan.shape_metrics().hits > 0);
-        assert_eq!(dom.shape_metrics().learns, 0);
     }
 
     #[tokio::test]
@@ -924,75 +899,6 @@ mod tests {
         assert_eq!(core.run("dev/y", r#"{"a":1}"#).await.len(), 1);
     }
 
-    /// A filter that arrives after a plan was learned has to void that plan,
-    /// or it would keep forwarding what the filter was meant to hold back.
-    #[tokio::test]
-    async fn a_filter_change_voids_learned_plans() {
-        let core = core(config());
-        assert_eq!(core.run("dev/x", r#"{"a":1,"b":2}"#).await.len(), 2);
-        assert_eq!(core.shape_stats().0, 1, "a plan was cached");
-
-        core.update_do_not_forward(vec!["/b$".to_string()]).unwrap();
-        assert_eq!(core.shape_stats().0, 0, "and dropped again");
-        assert_eq!(
-            core.run("dev/x", r#"{"a":1,"b":2}"#).await,
-            vec![("dev_x_a".to_string(), "1".to_string())]
-        );
-    }
-
-    #[tokio::test]
-    async fn convert_booleans_can_be_turned_off() {
-        let mut cfg = config();
-        cfg.convert_booleans = false;
-        let core = core(cfg);
-        assert_eq!(
-            core.run("dev/x", r#"{"a":"on","b":true}"#).await,
-            vec![
-                ("dev_x_a".to_string(), "on".to_string()),
-                ("dev_x_b".to_string(), "true".to_string()),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn expand_json_off_forwards_the_raw_message() {
-        let mut cfg = config();
-        cfg.expand_json = false;
-        let core = core(cfg);
-        let raw = r#"{"a":1}"#;
-        assert_eq!(
-            core.run("dev/x", raw).await,
-            vec![("dev_x".to_string(), raw.to_string())]
-        );
-    }
-
-    /// Values change constantly, the layout does not - so a new value must not
-    /// cost a relearn.
-    #[tokio::test]
-    async fn value_changes_do_not_need_a_relearn() {
-        let core = core(config());
-        for value in 0..20 {
-            core.run("dev/x", &format!(r#"{{"a":{value}}}"#)).await;
-        }
-        let (plans, learns) = core.shape_stats();
-        assert_eq!((plans, learns), (1, 1));
-        assert_eq!(core.shape_metrics().hits, 19);
-    }
-
-    /// A topic whose payloads the scanner keeps refusing must stop paying for
-    /// the attempt, but not forever.
-    #[tokio::test]
-    async fn a_topic_that_refuses_everything_stops_being_offered_a_plan() {
-        let core = core(config());
-        // An escaped string is never plannable.
-        for _ in 0..shape::NEGATIVE_STRIKES {
-            core.run("dev/x", r#"{"a":"a\nb"}"#).await;
-        }
-        let before = core.shape_metrics().negative_skips;
-        core.run("dev/x", r#"{"a":"a\nb"}"#).await;
-        assert!(core.shape_metrics().negative_skips > before);
-    }
-
     /// Nothing is handed to the egress when every leaf was filtered away, so a
     /// fully filtered message costs no send at all.
     #[tokio::test]
@@ -1022,18 +928,6 @@ mod tests {
             core.run("dev/x", r#"{"a":1,"b":2}"#).await,
             vec![("dev_x_b".to_string(), "2".to_string())]
         );
-    }
-
-    /// Two leaves that normalize onto the same input mean the later write wins,
-    /// so both routes have to agree on which one is later.
-    #[tokio::test]
-    async fn colliding_targets_keep_the_dom_ordering() {
-        let plan = core(config());
-        let dom = core(config());
-        dom.set_shape_cache_enabled(false);
-        // "b/c" and "b%c" both normalize to dev_x_b_c.
-        let payload = r#"{"b/c":1,"b%c":2}"#;
-        assert_eq!(plan.run("dev/x", payload).await, dom.run("dev/x", payload).await);
     }
 
     #[test]
@@ -1069,7 +963,7 @@ mod tests {
         core.handle_data("dev/x", b"\xff\xfe").await;
         assert_eq!(
             core.egress().drain(),
-            vec![("dev_x".to_string(), "[base64:／／4=]".replace('／', "/"))]
+            vec![("dev_x".to_string(), "[base64://4=]".to_string())]
         );
     }
 
@@ -1089,29 +983,6 @@ mod tests {
         assert!(err.0.contains("[unclosed"), "{}", err.0);
     }
 
-    /// The cached helpers are the reference the flattening routes are pinned
-    /// against, so they have to agree with them over the whole keyword table.
-    #[test]
-    fn the_cached_helpers_agree_with_the_shared_ones() {
-        let core = core(config());
-        for value in [
-            "true", "false", "on", "off", "yes", "no", "1", "0", "enabled", "disabled", "enable",
-            "disable", "check", "checked", "select", "selected", "23.5", "Rollo", "", " TRUE ",
-        ] {
-            assert_eq!(
-                core.convert_boolean(value),
-                flatten::convert_bool_value(value),
-                "{value}"
-            );
-        }
-        for topic in ["dev/a%b/c", "plain", "a//b", "%", ""] {
-            assert_eq!(
-                core.normalize_topic(topic),
-                flatten::normalize_topic_str(topic),
-                "{topic}"
-            );
-        }
-    }
     // -- the accessors the relay and the operator read ----------------------
 
     /// The getters hand back exactly what was configured, pattern for pattern.
@@ -1147,37 +1018,16 @@ mod tests {
         ]);
         assert_eq!(
             core.topic_whitelist(),
-            ["some_allowed_topic".to_string(), "another_allowed_topic".to_string()].into()
+            [
+                "some_allowed_topic".to_string(),
+                "another_allowed_topic".to_string()
+            ]
+            .into()
         );
     }
 
-    /// The whitelist holds Miniserver input names, not MQTT topics, so the
-    /// question is asked about the normalized name.
-    #[test]
-    fn is_in_whitelist_asks_about_the_normalized_name() {
-        let core = core(config());
-        core.update_topic_whitelist(vec!["a_b_c".to_string()]);
-        assert!(core.is_in_whitelist("a/b/c"));
-        assert!(!core.is_in_whitelist("a/b/d"));
-    }
-
-    /// `shape_stats` is the pair that was there first; `shape_metrics` is the
-    /// same two numbers plus the rest. They must not drift apart.
-    #[tokio::test]
-    async fn the_shape_stats_and_metrics_agree() {
-        let core = core(config());
-        core.run("dev/x", r#"{"a":1}"#).await;
-        core.run("dev/x", r#"{"a":2}"#).await;
-
-        let (plans, learns) = core.shape_stats();
-        let metrics = core.shape_metrics();
-        assert_eq!(metrics.plans, plans);
-        assert_eq!(metrics.learns, learns);
-        assert!(metrics.hits > 0, "the second message should have replayed");
-    }
-
-    /// `convert_booleans` reports what the core was built with, so the banner
-    /// and a bug report agree about it.
+    /// `convert_booleans` reports what the core was built with: the flag is
+    /// read from the config once, at construction.
     #[test]
     fn convert_booleans_reports_what_was_configured() {
         assert!(core(config()).convert_booleans());
@@ -1185,5 +1035,4 @@ mod tests {
         off.convert_booleans = false;
         assert!(!core(off).convert_booleans());
     }
-
 }

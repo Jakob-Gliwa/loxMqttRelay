@@ -1,0 +1,1 @@
+'cache_size' in config section 'general' no longer exists and is ignored: the caches it sized were no longer used for anything. Remove it from the file.

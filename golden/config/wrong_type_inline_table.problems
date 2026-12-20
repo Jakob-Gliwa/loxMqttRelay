@@ -1,6 +1,5 @@
 [general] 'log_level' expects str, got dict
 [general] 'base_topic' expects str, got dict
-[general] 'cache_size' expects int, got dict
 [broker] 'host' expects str, got dict
 [broker] 'port' expects int, got dict
 [broker] 'user' expects str | None, got dict

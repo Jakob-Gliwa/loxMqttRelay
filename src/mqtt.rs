@@ -10,7 +10,7 @@
 //! The UDP path in [`crate::udp`] publishes through [`MqttShared`] and joins the
 //! same route one step later.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,15 +22,16 @@ use bytes::Bytes;
 use bytestring::ByteString;
 use log::{debug, error, info, warn};
 use mqtt_glide::{
-    AppError, ClientBuilder, ClientId, InboundMessage, LifecycleHook, MqttClient as GlideClient,
-    PublishError, QoS, SessionPhase, StandardReconnectPolicy, StaticCredentials,
-    SubscribeAckReason, Subscription,
+    ClientBuilder, ClientError, ClientId, ConnectionOutcome, InboundMessage, LifecycleHook,
+    MqttClient as GlideClient, PublishError, QoS, ReconnectContext, ReconnectPolicy,
+    RetainHandling, SessionPhase, StandardReconnectPolicy, StaticCredentials, SubscribeAckReason,
+    Subscription, TlsConfig,
 };
 use tokio::sync::{Notify, mpsc};
 
 use crate::config::AppConfig;
-use crate::error::RelayError;
 use crate::control::ControlSink;
+use crate::error::RelayError;
 use crate::miniserver::LoxEgress;
 use crate::process::Core;
 use crate::util::{lock_recover, loggable, loggable_bytes};
@@ -43,9 +44,56 @@ const INBOUND_CAPACITY: usize = 4096;
 /// many light connections rather than one busy relay.
 const COMMAND_CAPACITY: usize = 1024;
 
-const KEEP_ALIVE: Duration = Duration::from_secs(60);
+/// Keep Alive in whole seconds, the unit the MQTT field carries.
+const KEEP_ALIVE_SECS: u16 = 60;
+
+/// First wait before redialling; it doubles with each failed attempt in a row
+/// up to [`RECONNECT_DELAY`], with jitter.
+const FIRST_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+/// Longest wait between two ordinary reconnect attempts.
 const RECONNECT_DELAY: Duration = Duration::from_secs(15);
+/// Logins refused in a row after which the relay waits [`MAX_AUTH_BACKOFF`]
+/// between attempts instead of [`RECONNECT_DELAY`].
+const AUTH_FAILURE_THRESHOLD: u32 = 10;
+/// Wait between logins once [`AUTH_FAILURE_THRESHOLD`] is reached. Wrong
+/// credentials do not fix themselves, and a broker that locks accounts after
+/// failed logins should not see one every 15 seconds for as long as the relay
+/// runs.
 const MAX_AUTH_BACKOFF: Duration = Duration::from_secs(300);
+
+/// The relay's reconnect timing.
+///
+/// Glide's [`StandardReconnectPolicy`] for everything, except a long streak of
+/// refused logins, which it would keep retrying at [`RECONNECT_DELAY`].
+/// Stateless: glide's driver counts the attempts and hands them over in the
+/// [`ReconnectContext`].
+#[derive(Debug, Clone, Copy)]
+struct RelayReconnect {
+    base: StandardReconnectPolicy,
+}
+
+impl RelayReconnect {
+    const fn new() -> Self {
+        Self {
+            base: StandardReconnectPolicy::backoff(FIRST_RECONNECT_DELAY, RECONNECT_DELAY),
+        }
+    }
+}
+
+impl ReconnectPolicy for RelayReconnect {
+    fn delay_after(&self, outcome: &ConnectionOutcome, ctx: &ReconnectContext) -> Option<Duration> {
+        if matches!(outcome, ConnectionOutcome::Auth(_))
+            && ctx.same_in_row >= AUTH_FAILURE_THRESHOLD
+        {
+            return Some(MAX_AUTH_BACKOFF);
+        }
+        self.base.delay_after(outcome, ctx)
+    }
+
+    fn stable_after(&self) -> Duration {
+        self.base.stable_after()
+    }
+}
 
 /// First wait after a SUBSCRIBE that did not reach the broker, doubled up to
 /// [`SUBSCRIBE_RETRY_MAX`]. Without the retry a single failed attempt left the
@@ -66,7 +114,7 @@ const UNDELIVERED_RING: usize = 32;
 /// there is nothing to retry, so the only thing owed to the operator is a
 /// truthful account of what was lost and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropReason {
+enum DropReason {
     /// There was no broker connection when the publish was attempted.
     Disconnected,
     /// The connection existed, but the publish did not make it onto the wire.
@@ -237,10 +285,10 @@ impl MqttShared {
         payload: &[u8],
         error: &PublishError,
         source: Option<SocketAddr>,
-    ) -> DropReason {
-        if matches!(error.error, AppError::NotConnected) {
+    ) {
+        if matches!(error.error, ClientError::NotConnected) {
             self.record_drop(topic, payload, DropReason::Disconnected, None, source);
-            return DropReason::Disconnected;
+            return;
         }
         self.record_drop(
             topic,
@@ -249,10 +297,10 @@ impl MqttShared {
             Some(&error.to_string()),
             source,
         );
-        DropReason::SendFailed
     }
 
-    /// Publish, or report why the message was lost. Never fails silently.
+    /// Publish, or log and remember why the message was lost. Never fails
+    /// silently.
     async fn deliver(
         &self,
         topic: ByteString,
@@ -261,10 +309,10 @@ impl MqttShared {
         qos: QoS,
         user_properties: Vec<(String, String)>,
         source: Option<SocketAddr>,
-    ) -> Option<DropReason> {
+    ) {
         let Some(client) = self.live_client() else {
             self.record_drop(&topic, &payload, DropReason::Disconnected, None, source);
-            return Some(DropReason::Disconnected);
+            return;
         };
         // Kept for the error path, where the log needs the same topic and
         // payload. Both clones are a refcount increment, not a copy.
@@ -277,9 +325,8 @@ impl MqttShared {
             user_properties,
         )
         .await;
-        match result {
-            Ok(()) => None,
-            Err(e) => Some(self.record_failure(&topic, &payload, &e, source)),
+        if let Err(e) = result {
+            self.record_failure(&topic, &payload, &e, source);
         }
     }
 
@@ -294,7 +341,7 @@ impl MqttShared {
         retain: bool,
         user_properties: Vec<(String, String)>,
         source: Option<SocketAddr>,
-    ) -> Option<DropReason> {
+    ) {
         self.deliver(
             topic,
             payload,
@@ -316,7 +363,7 @@ impl MqttShared {
     /// The PUBACK wait cannot stall a caller: glide bounds it with its
     /// `ack_timeout` (5s by default) and reports a timeout as an error, which is
     /// then logged and kept like any other lost publish.
-    pub(crate) async fn publish_status(&self, topic: &str, state: &str) -> Option<DropReason> {
+    pub(crate) async fn publish_status(&self, topic: &str, state: &str) {
         self.deliver(
             ByteString::from(topic),
             Bytes::copy_from_slice(state.as_bytes()),
@@ -328,7 +375,7 @@ impl MqttShared {
         .await
     }
 
-    /// Fire-and-forget publish for callers that hold the GIL and must not await.
+    /// Fire-and-forget publish for synchronous callers that cannot await.
     ///
     /// The disconnected case is settled here rather than in the spawned task, so
     /// the drop is visible to the caller as soon as this returns.
@@ -412,20 +459,17 @@ const STATUS_DISCONNECTING: &str = "Disconnecting";
 ///
 /// A rejected filter is a hole nothing fills: glide's registry only learns the
 /// filters the broker granted, and a retry would not change an ACL decision. So
-/// the session stays up, but it must not be advertised as healthy and the
-/// reconnect policy must not be told this was a good session - otherwise the
-/// relay reports `Connected` while data quietly never arrives.
-fn review_suback(
-    topics: &[String],
-    reasons: &[SubscribeAckReason],
-    reconnect: &StandardReconnectPolicy,
-) -> &'static str {
+/// the session stays up, but it must not be advertised as healthy - otherwise
+/// the relay reports `Connected` while data quietly never arrives.
+///
+/// A refusal does not feed the reconnect backoff: it ends no connection, so
+/// there is no redial to slow down, and an ACL change on the broker takes
+/// effect at the next reconnect or restart either way.
+fn review_suback(topics: &[String], reasons: &[SubscribeAckReason]) -> &'static str {
     let mut rejected = 0usize;
-    let mut auth_denied = false;
     for (topic, reason) in topics.iter().zip(reasons) {
         if !is_granted(*reason) {
             rejected += 1;
-            auth_denied |= matches!(reason, SubscribeAckReason::NotAuthorized);
             error!(
                 "Broker rejected subscription to '{}': {reason:?} - no messages will be received \
                  on it",
@@ -445,9 +489,6 @@ fn review_suback(
     }
 
     if rejected == 0 {
-        // Only arm the fast reconnect retry once the session is really usable,
-        // i.e. after the subscriptions are in place.
-        reconnect.mark_live();
         return STATUS_CONNECTED;
     }
 
@@ -456,29 +497,44 @@ fn review_suback(
          of {STATUS_CONNECTED}",
         topics.len()
     );
-    if auth_denied {
-        // Shares the auth streak with CONNECT failures, which is what backs the
-        // relay off instead of reconnecting into the same refusal every 15s.
-        let _ = reconnect.record_subscribe_auth_failure();
-    }
     STATUS_DEGRADED
+}
+
+/// The SUBSCRIBE entry for one filter.
+///
+/// The relay's own control topics get two options the data topics do not.
+/// No Local, so a publish the relay makes itself - a UDP datagram it forwards -
+/// is never delivered back to it as a command. And no retained messages at
+/// subscribe time: a retained `config/restart` would otherwise restart the relay
+/// on every start, forever, until someone cleared it on the broker. Both are
+/// only the first line: a broader data subscription such as `#` matches the
+/// same topics without them, which is why the UDP listener refuses these
+/// topics and the ingress worker drops retained control messages as well.
+fn subscription_for(topic: &str, control: &HashSet<String>) -> Subscription {
+    let subscription = Subscription::new(topic.to_owned(), QoS::AtMostOnce);
+    if control.contains(topic) {
+        subscription
+            .no_local(true)
+            .retain_handling(RetainHandling::NoAtSubscribe)
+    } else {
+        subscription
+    }
 }
 
 /// Subscribes and republishes the status topic after every (re)connect.
 ///
-/// This is what gmqtt's `on_connect` callback used to do. Glide restores
-/// subscriptions on a reconnect by itself, but only those its own registry
-/// knows, and that registry is filled from the SUBACKs of application
-/// subscribes - so the first pass here is what puts the filters in place at
-/// all. The later passes repeat a SUBSCRIBE glide has already sent, which the
-/// broker treats as a replacement; they are kept because this is also where
-/// the status topic is republished and the reconnect policy is marked live.
+/// Glide restores subscriptions on a reconnect by itself, but only those its
+/// own registry knows, and that registry is filled from the SUBACKs of
+/// application subscribes - so the first pass here is what puts the filters in
+/// place at all. The later passes repeat a SUBSCRIBE glide has already sent,
+/// which the broker treats as a replacement; they are kept because this is also
+/// where the status topic is republished.
 async fn resubscribe_loop(
     shared: Arc<MqttShared>,
     topics: Vec<String>,
+    control: HashSet<String>,
     status_topic: String,
     notify: Arc<Notify>,
-    reconnect: StandardReconnectPolicy,
 ) {
     loop {
         notify.notified().await;
@@ -492,13 +548,13 @@ async fn resubscribe_loop(
 
             let filters: Vec<Subscription> = topics
                 .iter()
-                .map(|topic| Subscription::new(topic.clone(), QoS::AtMostOnce))
+                .map(|topic| subscription_for(topic, &control))
                 .collect();
 
             info!("Subscribing to {} topic(s)", filters.len());
             match client.subscribe(filters).await {
                 Ok(reasons) => {
-                    let state = review_suback(&topics, &reasons, &reconnect);
+                    let state = review_suback(&topics, &reasons);
                     shared.publish_status(&status_topic, state).await;
                     break;
                 }
@@ -536,7 +592,7 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// The split between control and data happens here, in Rust: a data message goes
 /// to [`Core::process_data`], and only the relay's own control topics reach
-/// [`ControlSink`]. Whether acting on one of those needs the GIL is the sink's
+/// [`ControlSink`]. What acting on one of those involves is the sink's
 /// business, not this worker's - which is what keeps the data path free of it.
 ///
 /// Sequential on purpose. Awaiting the egress means a slow Miniserver backs up
@@ -568,31 +624,43 @@ async fn ingress_worker(
             continue;
         };
 
-        if let Err(e) = control.dispatch(kind, &message.payload) {
-            error!(
-                "Dropped control message on '{}': {e}",
+        if message.retain {
+            warn!(
+                "Ignored a retained message on control topic '{}': a stored command would \
+                 run again on every start. Clear it on the broker (publish an empty retained \
+                 message to the topic) and send the command without the retain flag.",
                 loggable(&message.topic)
             );
+            continue;
         }
+
+        control.dispatch(kind, &message.payload);
     }
 
     info!("MQTT ingress worker stopped");
 }
 
+/// The topic the relay reports its own state on.
+///
+/// A function because the UDP listener needs it too: it is one of the topics a
+/// datagram may not publish to.
+pub(crate) fn status_topic_for(base_topic: &str) -> String {
+    format!("{base_topic}status")
+}
 
 /// The relay's MQTT 5 client.
 ///
 /// Holds what a connection is made from; the connection itself lives in
 /// [`MqttShared`], which the UDP listener and the control topics also publish
 /// through.
-pub struct MqttClient {
+pub(crate) struct MqttClient {
     shared: Arc<MqttShared>,
-    reconnect: StandardReconnectPolicy,
     broker_url: String,
     client_id_prefix: String,
     status_topic: String,
     credentials: Option<(String, String)>,
     ack_timeout: Duration,
+    tls: Option<TlsConfig>,
 }
 
 impl MqttClient {
@@ -601,19 +669,16 @@ impl MqttClient {
     }
 }
 
-/// Everything [`connect_with`] needs, copied out of the client.
-///
-/// A separate struct so the connect can be driven from a task that outlives the
-/// call - and so the parameters can be built and inspected without opening a
-/// socket.
+/// Everything [`connect_with`] needs, copied out of the client and joined by
+/// the pieces the caller supplies (topics, core and control sink).
 pub(crate) struct ConnectParams {
     shared: Arc<MqttShared>,
-    reconnect: StandardReconnectPolicy,
     url: String,
     status_topic: String,
     client_id: ClientId,
     credentials: Option<(String, String)>,
     ack_timeout: Duration,
+    tls: Option<TlsConfig>,
     topics: Vec<String>,
     core: Arc<Core<LoxEgress>>,
     control: Arc<dyn ControlSink>,
@@ -623,12 +688,12 @@ pub(crate) struct ConnectParams {
 pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError> {
     let ConnectParams {
         shared,
-        reconnect,
         url,
         status_topic,
         client_id,
         credentials,
         ack_timeout,
+        tls,
         topics,
         core,
         control,
@@ -639,21 +704,24 @@ pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError
 
     let receive_maximum = NonZeroU16::new(u16::try_from(INBOUND_CAPACITY).unwrap_or(u16::MAX))
         .expect("non-zero receive maximum");
-    let command_capacity =
-        NonZeroUsize::new(COMMAND_CAPACITY).expect("non-zero command capacity");
+    let command_capacity = NonZeroUsize::new(COMMAND_CAPACITY).expect("non-zero command capacity");
 
     let mut builder = ClientBuilder::new(&url)
         .map_err(|e| RelayError::Mqtt(format!("invalid broker url '{url}': {e}")))?
         .inbound_sink(tx)
-        .reconnect(reconnect.clone())
+        .reconnect(RelayReconnect::new())
         .lifecycle(ConnectSignal {
             shared: Arc::clone(&shared),
             notify: Arc::clone(&notify),
         })
         .options(move |options| {
+            let options = match tls {
+                Some(tls) => options.tls(tls),
+                None => options,
+            };
             options
                 .client_id(client_id)
-                .keep_alive(KEEP_ALIVE)
+                .keep_alive(KEEP_ALIVE_SECS)
                 .ack_timeout(ack_timeout)
                 .receive_maximum(receive_maximum)
                 .command_channel_capacity(command_capacity)
@@ -672,13 +740,18 @@ pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError
         .map_err(|e| RelayError::Mqtt(e.to_string()))?;
     shared.client.store(Some(Arc::new(client)));
 
+    let control_topics: HashSet<String> = topics
+        .iter()
+        .filter(|topic| core.control_kind(topic).is_some())
+        .cloned()
+        .collect();
     tokio::spawn(ingress_worker(rx, core, control));
     tokio::spawn(resubscribe_loop(
         Arc::clone(&shared),
         topics,
+        control_topics,
         status_topic,
         notify,
-        reconnect,
     ));
 
     Ok(())
@@ -694,12 +767,15 @@ pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError
 pub(crate) async fn disconnect_with(shared: Arc<MqttShared>, status_topic: String) {
     if let Some(client) = shared.handle() {
         let farewell = shared.publish_status(&status_topic, STATUS_DISCONNECTING);
-        if tokio::time::timeout(FAREWELL_TIMEOUT, farewell).await.is_err() {
+        if tokio::time::timeout(FAREWELL_TIMEOUT, farewell)
+            .await
+            .is_err()
+        {
             warn!("Timed out announcing the shutdown on the status topic");
         }
-        if let Err(e) = client.shutdown().await {
-            warn!("Error during MQTT shutdown: {e}");
-        }
+        // Bounded by glide's own drain budget; anything still unacknowledged
+        // then is reported to its publisher, not here.
+        client.shutdown().await;
     }
     shared.session_live.store(false, Ordering::Release);
     shared.client.store(None);
@@ -714,12 +790,12 @@ impl MqttClient {
     ) -> ConnectParams {
         ConnectParams {
             shared: Arc::clone(&self.shared),
-            reconnect: self.reconnect.clone(),
             url: self.broker_url.clone(),
             status_topic: self.status_topic.clone(),
             client_id: ClientId::from_prefix(&self.client_id_prefix),
             credentials: self.credentials.clone(),
             ack_timeout: self.ack_timeout,
+            tls: self.tls.clone(),
             topics,
             core,
             control,
@@ -731,111 +807,179 @@ impl MqttClient {
     }
 
     /// The client as the relay builds it, from the loaded configuration.
-    pub(crate) fn build(config: &AppConfig) -> Self {
+    ///
+    /// Fails only on a TLS setting that cannot work, so the relay refuses to
+    /// start instead of connecting some other way than the one configured.
+    pub(crate) fn build(config: &AppConfig) -> Result<Self, RelayError> {
         let broker = &config.broker;
         // Glide appends a UUID, so the configured id acts as a prefix. That keeps
-        // ids unique across restarts, like the old timestamp suffix did.
+        // ids unique across restarts.
         let credentials = broker
             .user
             .clone()
             .filter(|u| !u.is_empty())
             .map(|u| (u, broker.password.clone().unwrap_or_default()));
+        let tls = tls_config(broker)?;
+        // The scheme only says what the log line says; `options.tls` is what
+        // turns TLS on, with the settings above.
+        let scheme = if tls.is_some() { "mqtts" } else { "mqtt" };
 
-        MqttClient {
+        Ok(MqttClient {
             shared: Arc::new(MqttShared::new()),
-            reconnect: StandardReconnectPolicy::new(RECONNECT_DELAY, MAX_AUTH_BACKOFF),
-            broker_url: format!("mqtt://{}:{}", broker.host, broker.port),
+            broker_url: format!("{scheme}://{}:{}", broker.host, broker.port),
             client_id_prefix: broker.client_id.clone(),
-            status_topic: format!("{}status", config.general.base_topic),
+            status_topic: status_topic_for(&config.general.base_topic),
             credentials,
             ack_timeout: Duration::from_secs(broker.ack_timeout.clamp(1, 300).unsigned_abs()),
+            tls,
+        })
+    }
+}
+
+/// The broker TLS settings, or `None` for a plaintext connection.
+///
+/// A `tls_*` path with `tls = false` is refused rather than ignored: whoever
+/// set it meant the connection to be encrypted, and quietly sending the broker
+/// password in the clear instead is the one outcome they did not ask for.
+fn tls_config(broker: &crate::config::BrokerConfig) -> Result<Option<TlsConfig>, RelayError> {
+    let set = |value: &Option<String>| value.clone().filter(|v| !v.trim().is_empty());
+    let ca_file = set(&broker.tls_ca_file);
+    let server_name = set(&broker.tls_server_name);
+    let client_cert = set(&broker.tls_client_cert);
+    let client_key = set(&broker.tls_client_key);
+
+    let refuse = |detail: String| Err(RelayError::Mqtt(detail));
+    if !broker.tls {
+        let named = [
+            ("tls_ca_file", &ca_file),
+            ("tls_server_name", &server_name),
+            ("tls_client_cert", &client_cert),
+            ("tls_client_key", &client_key),
+        ]
+        .into_iter()
+        .find(|(_, value)| value.is_some());
+        return match named {
+            Some((name, _)) => refuse(format!(
+                "'{name}' is set but 'tls' is off; set 'tls = true' (and the broker's TLS port), \
+                 or remove '{name}'"
+            )),
+            None => Ok(None),
+        };
+    }
+
+    let mut tls = match ca_file {
+        Some(path) => TlsConfig::ca_pem_file(path),
+        None => TlsConfig::system_roots(),
+    };
+    match (client_cert, client_key) {
+        (Some(cert), Some(key)) => tls = tls.client_auth_pem_files(cert, key),
+        (None, None) => {}
+        (Some(_), None) => {
+            return refuse("'tls_client_cert' is set without 'tls_client_key'".into());
+        }
+        (None, Some(_)) => {
+            return refuse("'tls_client_key' is set without 'tls_client_cert'".into());
         }
     }
+    if let Some(name) = server_name {
+        tls = tls
+            .server_name(&name)
+            .map_err(|e| RelayError::Mqtt(format!("'tls_server_name' is not usable: {e}")))?;
+    }
+    Ok(Some(tls))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn policy() -> StandardReconnectPolicy {
-        StandardReconnectPolicy::new(RECONNECT_DELAY, MAX_AUTH_BACKOFF)
-    }
-
     fn topics() -> Vec<String> {
         vec!["home/#".to_owned(), "sensor/#".to_owned()]
     }
 
-    /// `mark_live` is not observable directly, but it resets the auth streak -
-    /// so a streak set beforehand shows whether the session was accepted.
     #[test]
-    fn a_fully_granted_suback_makes_the_session_live() {
-        let reconnect = policy();
-        reconnect.record_subscribe_auth_failure();
-
+    fn a_fully_granted_suback_reports_connected() {
         let state = review_suback(
             &topics(),
             &[
                 SubscribeAckReason::GrantedQos0,
                 SubscribeAckReason::GrantedQos1,
             ],
-            &reconnect,
         );
 
         assert_eq!(state, STATUS_CONNECTED);
-        assert_eq!(reconnect.consecutive_auth_failures(), 0, "mark_live resets the streak");
     }
 
     /// A filter the broker refused is a hole nothing fills, so the relay must
-    /// not advertise itself as healthy - and the session must not count as good.
+    /// not advertise itself as healthy.
     #[test]
     fn one_rejected_filter_degrades_the_whole_session() {
-        let reconnect = policy();
-        reconnect.record_subscribe_auth_failure();
-
-        let state = review_suback(
-            &topics(),
-            &[
-                SubscribeAckReason::GrantedQos0,
-                SubscribeAckReason::TopicFilterInvalid,
-            ],
-            &reconnect,
-        );
-
-        assert_eq!(state, STATUS_DEGRADED);
-        // Not an ACL refusal, so the streak is neither reset nor extended.
-        assert_eq!(reconnect.consecutive_auth_failures(), 1);
-    }
-
-    /// An ACL refusal joins the auth streak: reconnecting into the same refusal
-    /// every 15 seconds forever is what the streak backs off from.
-    #[test]
-    fn a_not_authorized_filter_counts_against_the_auth_streak() {
-        let reconnect = policy();
-
-        let state = review_suback(
-            &topics(),
-            &[
-                SubscribeAckReason::GrantedQos0,
-                SubscribeAckReason::NotAuthorized,
-            ],
-            &reconnect,
-        );
-
-        assert_eq!(state, STATUS_DEGRADED);
-        assert_eq!(reconnect.consecutive_auth_failures(), 1);
+        for refusal in [
+            SubscribeAckReason::TopicFilterInvalid,
+            SubscribeAckReason::NotAuthorized,
+        ] {
+            let state = review_suback(&topics(), &[SubscribeAckReason::GrantedQos0, refusal]);
+            assert_eq!(state, STATUS_DEGRADED, "{refusal:?}");
+        }
     }
 
     /// Fewer reasons than filters used to vanish into `zip`, leaving the relay
     /// to report a session in which nothing was ever confirmed.
     #[test]
     fn an_unanswered_filter_is_not_taken_for_granted() {
-        let reconnect = policy();
-        reconnect.record_subscribe_auth_failure();
-
-        let state = review_suback(&topics(), &[SubscribeAckReason::GrantedQos0], &reconnect);
+        let state = review_suback(&topics(), &[SubscribeAckReason::GrantedQos0]);
 
         assert_eq!(state, STATUS_DEGRADED);
-        assert_eq!(reconnect.consecutive_auth_failures(), 1);
+    }
+
+    // -- reconnect timing ----------------------------------------------------
+
+    fn refused_login() -> ConnectionOutcome {
+        ConnectionOutcome::Auth(mqtt_glide::AuthError::not_authorized())
+    }
+
+    fn broker_gone() -> ConnectionOutcome {
+        ConnectionOutcome::Transport(mqtt_glide::TransportError::Connection("refused".into()))
+    }
+
+    fn delay(outcome: &ConnectionOutcome, attempt: u32) -> Duration {
+        RelayReconnect::new()
+            .delay_after(outcome, &ReconnectContext::new(attempt, None))
+            .expect("the relay never gives up reconnecting")
+    }
+
+    /// A broker that is down is redialled quickly at first, and never waited
+    /// for longer than [`RECONNECT_DELAY`] - however long it stays down.
+    #[test]
+    fn an_unreachable_broker_is_retried_within_the_reconnect_delay() {
+        assert!(delay(&broker_gone(), 1) <= FIRST_RECONNECT_DELAY);
+        for attempt in [5, 50, 5000] {
+            assert!(
+                delay(&broker_gone(), attempt) <= RECONNECT_DELAY,
+                "attempt {attempt}"
+            );
+        }
+    }
+
+    /// Wrong credentials are retried like any failure until the streak reaches
+    /// the threshold, then only every [`MAX_AUTH_BACKOFF`].
+    #[test]
+    fn a_long_streak_of_refused_logins_backs_off() {
+        assert!(delay(&refused_login(), AUTH_FAILURE_THRESHOLD - 1) <= RECONNECT_DELAY);
+        assert_eq!(
+            delay(&refused_login(), AUTH_FAILURE_THRESHOLD),
+            MAX_AUTH_BACKOFF
+        );
+        assert_eq!(delay(&refused_login(), 1000), MAX_AUTH_BACKOFF);
+    }
+
+    /// The streak is of refusals in a row: a broker that was unreachable for
+    /// a while and then refuses the login starts counting from that refusal.
+    #[test]
+    fn only_refusals_in_a_row_count_toward_the_auth_backoff() {
+        let ctx = ReconnectContext::new(AUTH_FAILURE_THRESHOLD + 5, None).same_in_row(1);
+        let wait = RelayReconnect::new().delay_after(&refused_login(), &ctx);
+        assert!(wait.is_some_and(|wait| wait <= RECONNECT_DELAY), "{wait:?}");
     }
 
     // -- what a lost publish leaves behind ----------------------------------
@@ -845,11 +989,11 @@ mod tests {
     // visible: the publish says why, and the last few stay readable.
 
     fn unconnected() -> MqttClient {
-        let mut config = crate::config::AppConfig::default();
+        let mut config = AppConfig::default();
         config.broker.host = "127.0.0.1".to_owned();
         config.broker.port = 1883;
         config.general.base_topic = "myrelay/".to_owned();
-        MqttClient::build(&config)
+        MqttClient::build(&config).expect("a usable configuration")
     }
 
     /// `connected` follows the session, not the existence of a handle.
@@ -866,7 +1010,7 @@ mod tests {
         let client = unconnected();
         let shared = client.shared();
 
-        let dropped = shared
+        shared
             .publish(
                 ByteString::from_static("some/topic"),
                 Bytes::from_static(b"value"),
@@ -875,7 +1019,6 @@ mod tests {
                 None,
             )
             .await;
-        assert_eq!(dropped.map(DropReason::as_str), Some("broker not connected"));
         assert_eq!(
             shared.take_undelivered(),
             vec![(
@@ -931,24 +1074,119 @@ mod tests {
     /// The status topic hangs off the configured base topic.
     #[test]
     fn the_status_topic_follows_the_base_topic() {
-        let mut config = crate::config::AppConfig::default();
+        let mut config = AppConfig::default();
         config.general.base_topic = "somewhere/else/".to_owned();
         assert_eq!(
-            MqttClient::build(&config).status_topic(),
+            MqttClient::build(&config)
+                .expect("a usable configuration")
+                .status_topic(),
             "somewhere/else/status"
         );
+    }
+
+    // -- broker TLS -----------------------------------------------------
+
+    fn broker_with(edit: impl FnOnce(&mut crate::config::BrokerConfig)) -> AppConfig {
+        let mut config = AppConfig::default();
+        edit(&mut config.broker);
+        config
+    }
+
+    fn refusal(config: &AppConfig) -> String {
+        match MqttClient::build(config) {
+            Ok(_) => panic!("the configuration was accepted"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn tls_is_off_unless_asked_for() {
+        let client = MqttClient::build(&AppConfig::default()).expect("defaults");
+        assert!(client.tls.is_none());
+        assert!(
+            client.broker_url.starts_with("mqtt://"),
+            "{}",
+            client.broker_url
+        );
+    }
+
+    #[test]
+    fn tls_on_trusts_the_system_roots_and_says_so_in_the_url() {
+        let config = broker_with(|b| {
+            b.tls = true;
+            b.port = 8883;
+        });
+        let client = MqttClient::build(&config).expect("a TLS configuration");
+        assert!(client.tls.is_some());
+        assert_eq!(client.broker_url, "mqtts://localhost:8883");
+    }
+
+    /// A TLS setting with TLS off is a mistake that would send the password in
+    /// the clear, so it stops the start instead of being ignored.
+    #[test]
+    fn a_tls_setting_without_tls_is_refused() {
+        let config = broker_with(|b| b.tls_ca_file = Some("/certs/ca.pem".to_owned()));
+        let message = refusal(&config);
+        assert!(
+            message.contains("'tls_ca_file' is set but 'tls' is off"),
+            "{message}"
+        );
+
+        // An empty value is no setting, the way the file writes an unset one.
+        let config = broker_with(|b| b.tls_ca_file = Some(String::new()));
+        assert!(MqttClient::build(&config).expect("unset").tls.is_none());
+    }
+
+    #[test]
+    fn a_client_certificate_needs_its_key_and_the_other_way_round() {
+        let config = broker_with(|b| {
+            b.tls = true;
+            b.tls_client_cert = Some("client.pem".to_owned());
+        });
+        assert!(refusal(&config).contains("without 'tls_client_key'"));
+        let config = broker_with(|b| {
+            b.tls = true;
+            b.tls_client_key = Some("client.key".to_owned());
+        });
+        assert!(refusal(&config).contains("without 'tls_client_cert'"));
+        let config = broker_with(|b| {
+            b.tls = true;
+            b.tls_client_cert = Some("client.pem".to_owned());
+            b.tls_client_key = Some("client.key".to_owned());
+        });
+        // The files are read on connect, so a pair is accepted here.
+        assert!(MqttClient::build(&config).expect("a pair").tls.is_some());
+    }
+
+    #[test]
+    fn the_server_name_has_to_be_a_name_or_an_address() {
+        let config = broker_with(|b| {
+            b.tls = true;
+            b.tls_server_name = Some("broker.lan".to_owned());
+        });
+        assert!(MqttClient::build(&config).is_ok());
+        let config = broker_with(|b| {
+            b.tls = true;
+            b.tls_server_name = Some("not a name".to_owned());
+        });
+        assert!(refusal(&config).contains("'tls_server_name' is not usable"));
     }
 
     /// An empty broker user means no credentials at all, not empty ones.
     #[test]
     fn an_empty_user_is_no_credentials() {
-        let mut config = crate::config::AppConfig::default();
+        let mut config = AppConfig::default();
         config.broker.user = Some(String::new());
         config.broker.password = Some("ignored".to_owned());
-        assert!(MqttClient::build(&config).credentials.is_none());
+        assert!(
+            MqttClient::build(&config)
+                .expect("a usable configuration")
+                .credentials
+                .is_none()
+        );
 
         config.broker.user = Some("someone".to_owned());
-        let with = MqttClient::build(&config);
+        let with = MqttClient::build(&config).expect("a usable configuration");
         assert_eq!(
             with.credentials,
             Some(("someone".to_owned(), "ignored".to_owned()))
@@ -958,16 +1196,91 @@ mod tests {
     /// The default is glide's own, so leaving the field out changes nothing.
     #[test]
     fn the_ack_timeout_defaults_to_glides_and_follows_the_config() {
-        let mut config = crate::config::AppConfig::default();
+        let mut config = AppConfig::default();
         assert_eq!(
-            MqttClient::build(&config).ack_timeout,
+            MqttClient::build(&config)
+                .expect("a usable configuration")
+                .ack_timeout,
             mqtt_glide::DEFAULT_ACK_TIMEOUT
         );
 
         config.broker.ack_timeout = 30;
         assert_eq!(
-            MqttClient::build(&config).ack_timeout,
+            MqttClient::build(&config)
+                .expect("a usable configuration")
+                .ack_timeout,
             Duration::from_secs(30)
+        );
+    }
+
+    // -- the control topics' subscription options and retained messages -----
+
+    /// Only the relay's own control topics get No Local and skip retained
+    /// messages; a data subscription keeps the defaults it always had.
+    #[test]
+    fn only_control_topics_are_subscribed_without_local_and_retained_messages() {
+        let control: HashSet<String> = ["r/config/set".to_owned()].into();
+
+        let command = subscription_for("r/config/set", &control);
+        assert!(command.options.no_local);
+        assert_eq!(
+            command.options.retain_handling,
+            RetainHandling::NoAtSubscribe
+        );
+
+        let data = subscription_for("home/#", &control);
+        assert!(!data.options.no_local);
+        assert_eq!(data.options.retain_handling, RetainHandling::AtSubscribe);
+    }
+
+    /// Records what reaches the control sink.
+    struct RecordingSink(Mutex<Vec<crate::process::ControlTopic>>);
+
+    impl ControlSink for RecordingSink {
+        fn dispatch(&self, kind: crate::process::ControlTopic, _payload: &[u8]) {
+            lock_recover(&self.0).push(kind);
+        }
+    }
+
+    fn inbound(topic: &str, retain: bool) -> InboundMessage {
+        // Non-exhaustive since glide 0.6: built, then the flag set.
+        let mut message = InboundMessage::new(ByteString::from(topic), Bytes::from_static(b"{}"));
+        message.retain = retain;
+        message
+    }
+
+    /// A retained control message is a command that would run again on every
+    /// start - a retained `config/restart` is a restart loop - so it never
+    /// reaches the sink. The same command sent live still does.
+    #[tokio::test]
+    async fn a_retained_control_message_is_ignored() {
+        use crate::miniserver::{LoxEgress, MsShared};
+        use crate::process::testing::{BASE_TOPIC, config};
+
+        let core = Arc::new(
+            Core::new(config(), LoxEgress::new(Arc::new(MsShared::new()))).expect("a core"),
+        );
+        let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let (tx, rx) = mpsc::channel(8);
+        let worker = tokio::spawn(ingress_worker(
+            rx,
+            core,
+            Arc::clone(&sink) as Arc<dyn ControlSink>,
+        ));
+
+        let restart = format!("{BASE_TOPIC}config/restart");
+        tx.send(inbound(&restart, true)).await.expect("sent");
+        tx.send(inbound(&format!("{BASE_TOPIC}config/set"), true))
+            .await
+            .expect("sent");
+        tx.send(inbound(&restart, false)).await.expect("sent");
+        drop(tx);
+        worker.await.expect("the worker ends with the channel");
+
+        assert_eq!(
+            *lock_recover(&sink.0),
+            [crate::process::ControlTopic::ConfigReload],
+            "only the live restart may reach the sink"
         );
     }
 }

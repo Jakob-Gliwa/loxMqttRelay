@@ -26,12 +26,9 @@ use crate::util::loggable;
 
 /// Somewhere a recognised control topic can be acted on.
 pub(crate) trait ControlSink: Send + Sync {
-    /// Act on one control topic.
-    ///
-    /// Reports failure as text rather than as an error type: the caller only
-    /// logs it, next to the topic the message arrived on, and implementors do
-    /// not share an error type.
-    fn dispatch(&self, kind: ControlTopic, payload: &[u8]) -> Result<(), String>;
+    /// Act on one control topic. Failures are logged by the implementor; there
+    /// is nothing the caller could do about one.
+    fn dispatch(&self, kind: ControlTopic, payload: &[u8]);
 }
 
 /// The four actions a control topic can trigger.
@@ -41,21 +38,21 @@ pub(crate) trait ControlSink: Send + Sync {
 /// `restart: true`, so the re-exec happens once the runtime has been shut down
 /// rather than from inside the message path. Nothing here can fail in a way the
 /// caller could act on, which is why it never reports anything.
-pub(crate) struct NativeControlSink {
+pub(crate) struct ControlHandler {
     config: Arc<ConfigStore>,
     mqtt: Arc<MqttShared>,
     config_response: String,
     signals: Signals,
 }
 
-impl NativeControlSink {
+impl ControlHandler {
     pub(crate) fn new(
         config: Arc<ConfigStore>,
         mqtt: Arc<MqttShared>,
         config_response: String,
         signals: Signals,
     ) -> Self {
-        NativeControlSink {
+        ControlHandler {
             config,
             mqtt,
             config_response,
@@ -64,8 +61,8 @@ impl NativeControlSink {
     }
 }
 
-impl ControlSink for NativeControlSink {
-    fn dispatch(&self, kind: ControlTopic, payload: &[u8]) -> Result<(), String> {
+impl ControlSink for ControlHandler {
+    fn dispatch(&self, kind: ControlTopic, payload: &[u8]) {
         match kind {
             ControlTopic::MiniserverStartup => {
                 if self.config.snapshot().miniserver.sync_with_miniserver {
@@ -111,7 +108,6 @@ impl ControlSink for NativeControlSink {
                 self.signals.request_stop("configuration changed", true);
             }
         }
-        Ok(())
     }
 }
 
@@ -124,7 +120,7 @@ mod tests {
     const RESPONSE: &str = "myrelay/config/response";
 
     struct Harness {
-        sink: NativeControlSink,
+        sink: ControlHandler,
         config: Arc<ConfigStore>,
         mqtt: Arc<MqttShared>,
         signals: Signals,
@@ -143,7 +139,7 @@ mod tests {
             let mqtt = Arc::new(MqttShared::new());
             let (signals, stop) = Signals::new();
             Harness {
-                sink: NativeControlSink::new(
+                sink: ControlHandler::new(
                     Arc::clone(&config),
                     Arc::clone(&mqtt),
                     RESPONSE.to_owned(),
@@ -158,7 +154,7 @@ mod tests {
         }
 
         fn dispatch(&self, kind: ControlTopic, payload: &[u8]) {
-            self.sink.dispatch(kind, payload).expect("never reports");
+            self.sink.dispatch(kind, payload);
         }
 
         /// What a `config/get` tried to publish.
@@ -233,7 +229,10 @@ mod tests {
         assert_eq!(payload, &harness.config.safe_json());
 
         let text = String::from_utf8(payload.clone()).expect("utf-8");
-        assert!(!text.contains("hunter2"), "the password was published: {text}");
+        assert!(
+            !text.contains("hunter2"),
+            "the password was published: {text}"
+        );
         assert!(!text.contains("someone"), "the user was published: {text}");
         assert!(text.contains("\"host\":\"localhost\""), "{text}");
     }
@@ -269,7 +268,10 @@ mod tests {
                 expected,
                 "{kind:?}"
             );
-            assert!(harness.restart_requested(), "{kind:?} did not ask to restart");
+            assert!(
+                harness.restart_requested(),
+                "{kind:?} did not ask to restart"
+            );
         }
     }
 
@@ -294,9 +296,23 @@ mod tests {
             // Protected: another host would be authenticated against with these
             // credentials after the restart.
             br#"{"host": "evil.example"}"#.as_slice(),
+            // Protected: turning TLS off, or trusting another CA, would expose
+            // the broker credentials to whoever can then intercept them.
+            br#"{"tls": false}"#.as_slice(),
+            br#"{"tls_ca_file": "/tmp/attacker-ca.pem"}"#.as_slice(),
+            br#"{"tls_server_name": "evil.example"}"#.as_slice(),
+            br#"{"miniserver_serial": "504F94AAAAAA"}"#.as_slice(),
+            br#"{"miniserver_tls": "off"}"#.as_slice(),
+            br#"{"miniserver_cert_sha256": "00"}"#.as_slice(),
+            // Protected: each of these widens who may reach the Miniserver.
+            br#"{"topic_whitelist": ["any_input"]}"#.as_slice(),
+            br#"{"sync_with_miniserver": false}"#.as_slice(),
+            br#"{"udp_source_filter_enabled": false}"#.as_slice(),
+            br#"{"udp_allowed_sources": ["203.0.113.9"]}"#.as_slice(),
             br#"{"no_such_field": 1}"#.as_slice(),
             br#"{"udp_in_port": 0}"#.as_slice(),
-            br#"{"cache_size": "not a number"}"#.as_slice(),
+            br#"{"ack_timeout": "not a number"}"#.as_slice(),
+            br#"{"ack_timeout": 9223372036854775807}"#.as_slice(),
         ] {
             let harness = Harness::new(AppConfig::default());
             harness.dispatch(ControlTopic::ConfigSet, payload);
@@ -337,11 +353,25 @@ mod tests {
 
     // -- config/update and config/restart -----------------------------------
 
+    /// A field this release dropped is skipped with a warning, so a sender
+    /// written for an older release keeps working; the rest of the batch
+    /// applies.
+    #[test]
+    fn a_retired_field_is_ignored_and_the_rest_applies() {
+        let harness = Harness::new(AppConfig::default());
+        harness.dispatch(
+            ControlTopic::ConfigSet,
+            br#"{"cache_size": 100000, "ack_timeout": 9}"#,
+        );
+        assert_eq!(harness.config.snapshot().broker.ack_timeout, 9);
+        assert!(harness.restart_requested());
+    }
+
     /// Both only restart. Neither carries a payload, and neither may mutate.
     #[test]
     fn a_reload_restarts_without_touching_the_configuration() {
         let harness = Harness::new(AppConfig::default());
-        harness.dispatch(ControlTopic::ConfigReload, br#"{"cache_size": 5}"#);
+        harness.dispatch(ControlTopic::ConfigReload, br#"{"ack_timeout": 9}"#);
         assert_eq!(harness.config.snapshot(), AppConfig::default());
         assert!(harness.restart_requested());
     }
@@ -356,7 +386,10 @@ mod tests {
         harness.dispatch(ControlTopic::MiniserverStartup, b"");
 
         assert!(harness.resync_requested());
-        assert!(!harness.stop_requested(), "a startup event is not a restart");
+        assert!(
+            !harness.stop_requested(),
+            "a startup event is not a restart"
+        );
     }
 
     #[test]
@@ -369,5 +402,4 @@ mod tests {
 
         assert!(!harness.resync_requested());
     }
-
 }

@@ -1,7 +1,6 @@
 [general]
 log_level = "debug"
 base_topic = "myrelay/"
-cache_size = 100000
 
 [broker]
 host = "localhost"
@@ -10,10 +9,18 @@ user = ""
 password = ""
 client_id = "loxmqttrelay"
 ack_timeout = 5
+tls = false
+tls_ca_file = ""
+tls_server_name = ""
+tls_client_cert = ""
+tls_client_key = ""
 
 [miniserver]
 miniserver_ip = "127.0.0.1"
 miniserver_port = 80
+miniserver_tls = "auto"
+miniserver_serial = ""
+miniserver_cert_sha256 = ""
 miniserver_user = ""
 miniserver_pass = ""
 sync_with_miniserver = true

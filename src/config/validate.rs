@@ -10,7 +10,9 @@
 //! is expected, because that is a natural thing to publish, whereas a TOML file
 //! has real arrays and no reason to. Everything else is shared.
 
-use crate::config::schema::{Check, ConfigSection, FieldKind, FieldSpec, field};
+use crate::config::schema::{
+    Check, ConfigSection, FieldKind, FieldSpec, MINISERVER_TLS_MODES, field, normalize_tls_mode,
+};
 use crate::config::value::CfgValue;
 use crate::util::strip_space;
 
@@ -57,10 +59,7 @@ pub(crate) fn type_mismatch(
         }
         FieldKind::Bool => match value {
             CfgValue::Bool(_) => None,
-            other => Some(format!(
-                "'{name}' expects bool, got {}",
-                other.type_name()
-            )),
+            other => Some(format!("'{name}' expects bool, got {}", other.type_name())),
         },
         FieldKind::Int => match value {
             CfgValue::Int(_) => None,
@@ -84,10 +83,6 @@ pub(crate) fn value_problem(name: &str, checks: &[Check], value: &CfgValue) -> O
                 .as_int()
                 .filter(|n| !(1..=65535).contains(n))
                 .map(|n| format!("'{name}' must be between 1 and 65535, got {n}")),
-            Check::NonNegative => value
-                .as_int()
-                .filter(|n| *n < 0)
-                .map(|n| format!("'{name}' cannot be negative, got {n}")),
             Check::AckTimeout => value
                 .as_int()
                 .filter(|n| !ACK_TIMEOUT_SECS.contains(n))
@@ -107,23 +102,75 @@ pub(crate) fn value_problem(name: &str, checks: &[Check], value: &CfgValue) -> O
                         LOG_LEVELS.join(", ")
                     )
                 }),
-            Check::NonBlankTopic => value
-                .as_str()
-                .filter(|s| strip_space(s).is_empty())
-                .map(|_| {
-                    "'base_topic' cannot be empty - it prefixes every control topic".to_owned()
-                }),
+            Check::NonBlankTopic => {
+                value
+                    .as_str()
+                    .filter(|s| strip_space(s).is_empty())
+                    .map(|_| {
+                        "'base_topic' cannot be empty - it prefixes every control topic".to_owned()
+                    })
+            }
             Check::NonBlank => value
                 .as_str()
                 .filter(|s| strip_space(s).is_empty())
                 .map(|_| format!("'{name}' cannot be empty")),
             Check::RegexList => regex_problem(name, value),
+            Check::Serial => value.as_str().and_then(|s| serial_problem(name, s)),
+            Check::MiniserverTls => value
+                .as_str()
+                .filter(|s| !MINISERVER_TLS_MODES.contains(&normalize_tls_mode(s).as_str()))
+                .map(|s| {
+                    format!(
+                        "'{name}' must be one of {}, got '{s}'",
+                        MINISERVER_TLS_MODES.join(", ")
+                    )
+                }),
+            Check::Sha256 => value.as_str().and_then(|s| sha256_problem(name, s)),
         };
         if problem.is_some() {
             return problem;
         }
     }
     None
+}
+
+/// Why `text` is not a Miniserver serial. Empty means none is configured.
+fn serial_problem(name: &str, text: &str) -> Option<String> {
+    let digits: String = strip_space(text)
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-'))
+        .collect();
+    if digits.is_empty() || (digits.len() == 12 && digits.chars().all(|c| c.is_ascii_hexdigit())) {
+        return None;
+    }
+    Some(format!(
+        "'{name}' must be the Miniserver's serial number, twelve hex digits such as \
+         504F94A00000, got '{text}'"
+    ))
+}
+
+/// Why `text` is not a SHA-256 fingerprint. Empty means none is configured.
+fn sha256_problem(name: &str, text: &str) -> Option<String> {
+    if strip_space(text).is_empty() || parse_sha256(text).is_some() {
+        return None;
+    }
+    Some(format!(
+        "'{name}' must be a SHA-256 fingerprint, 64 hex digits (colons allowed), got '{text}'"
+    ))
+}
+
+/// A SHA-256 fingerprint as written by `openssl dgst`, with or without colons.
+pub(crate) fn parse_sha256(text: &str) -> Option<[u8; 32]> {
+    let digits: Vec<u8> = strip_space(text).bytes().filter(|b| *b != b':').collect();
+    if digits.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (byte, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// The first unusable pattern in a filter list.

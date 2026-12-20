@@ -1,6 +1,5 @@
 [general] 'log_level' expects str, got bool
 [general] 'base_topic' expects str, got bool
-[general] 'cache_size' expects int, got bool
 [broker] 'host' expects str, got bool
 [broker] 'port' expects int, got bool
 [broker] 'user' expects str | None, got bool

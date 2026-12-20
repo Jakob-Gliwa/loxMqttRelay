@@ -1,7 +1,6 @@
 [general]
 log_level = ["a", "b"]
 base_topic = ["a", "b"]
-cache_size = ["a", "b"]
 
 [broker]
 host = ["a", "b"]

@@ -52,16 +52,15 @@ jobs:
 
       # Against the advisory database as it is today, not as it was when the
       # lockfile last changed - so an advisory published against an unchanged
-      # tree fails the next run. Accepted advisories live in .cargo/audit.toml.
+      # tree fails the next run. An advisory that has to be accepted goes in
+      # .cargo/audit.toml, with its reason; there is none at present.
       - name: Audit dependencies
         run: cargo audit
 
-      # Formatting is checked but not enforced yet: the tree predates a rustfmt
-      # that reflows several files, and reformatting them wholesale would bury
-      # the port's diff. Turn `continue-on-error` off once that is done.
+      # Enforced: the tree was reformatted once (see .git-blame-ignore-revs),
+      # so any drift now is a change that should not land as it is.
       - name: Check formatting
         run: cargo fmt --check
-        continue-on-error: true
 
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
@@ -73,8 +72,6 @@ jobs:
       # `lto` settings, and both binaries actually linking.
       - name: Build the relay binaries
         run: cargo build --release --locked --bin loxmqttrelay-relay --bin loxmqttrelay
-
-
 
   # --- BUILD STAGE (one native runner per platform, no QEMU) ---
   build:
@@ -117,7 +114,7 @@ jobs:
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       # PR: prove it compiles on this platform - including both Rust variants and
-      # the extension check in the Dockerfile - and never push.
+      # the `ldd` static-linkage check in the Dockerfile - and never push.
       - name: Build image (PR validation, no push)
         if: github.event_name == 'pull_request'
         uses: docker/build-push-action@v7
