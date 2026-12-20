@@ -308,6 +308,10 @@ mod tests {
             br#"{"no_such_field": 1}"#.as_slice(),
             br#"{"udp_in_port": 0}"#.as_slice(),
             br#"{"cache_size": "not a number"}"#.as_slice(),
+            // Settable remotely, so bounded: this value used to be accepted,
+            // written out, and crash every start after the restart.
+            br#"{"cache_size": 9223372036854775807}"#.as_slice(),
+            br#"{"cache_size": 1000001}"#.as_slice(),
         ] {
             let harness = Harness::new(AppConfig::default());
             harness.dispatch(ControlTopic::ConfigSet, payload);

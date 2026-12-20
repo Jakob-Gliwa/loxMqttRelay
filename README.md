@@ -618,8 +618,9 @@ configuration and `config.toml` untouched - no restart is triggered either.
 
 Three things are refused:
 
-- **Wrong types.** `{"cache_size": "many"}` is rejected instead of being written
-  to the file. Since an update restarts the relay, an unusable value would
+- **Wrong types and out-of-range values.** `{"cache_size": "many"}` is rejected
+  instead of being written to the file, and so is a `cache_size` above
+  1,000,000. Since an update restarts the relay, an unusable value would
   otherwise leave it unable to start.
 - **Endpoints and credentials.** `host`, `port`, `user`, `password`,
   `miniserver_ip`, `miniserver_port`, `miniserver_user` and `miniserver_pass`

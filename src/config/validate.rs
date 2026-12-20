@@ -10,7 +10,7 @@
 //! is expected, because that is a natural thing to publish, whereas a TOML file
 //! has real arrays and no reason to. Everything else is shared.
 
-use crate::config::schema::{Check, ConfigSection, FieldKind, FieldSpec, field};
+use crate::config::schema::{Check, ConfigSection, FieldKind, FieldSpec, MAX_CACHE_SIZE, field};
 use crate::config::value::CfgValue;
 use crate::util::strip_space;
 
@@ -81,10 +81,17 @@ pub(crate) fn value_problem(name: &str, checks: &[Check], value: &CfgValue) -> O
                 .as_int()
                 .filter(|n| !(1..=65535).contains(n))
                 .map(|n| format!("'{name}' must be between 1 and 65535, got {n}")),
-            Check::NonNegative => value
-                .as_int()
-                .filter(|n| *n < 0)
-                .map(|n| format!("'{name}' cannot be negative, got {n}")),
+            Check::CacheSize => value.as_int().and_then(|n| {
+                if n < 0 {
+                    Some(format!("'{name}' cannot be negative, got {n}"))
+                } else if n > MAX_CACHE_SIZE {
+                    Some(format!(
+                        "'{name}' cannot be more than {MAX_CACHE_SIZE}, got {n}"
+                    ))
+                } else {
+                    None
+                }
+            }),
             Check::AckTimeout => value
                 .as_int()
                 .filter(|n| !ACK_TIMEOUT_SECS.contains(n))

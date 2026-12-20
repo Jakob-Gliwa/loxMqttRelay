@@ -91,13 +91,22 @@ impl FieldKind {
     }
 }
 
+/// The most entries `cache_size` may ask for.
+///
+/// Ten times the default. A ceiling is needed because the field can be set over
+/// MQTT, and an unbounded value used to be a crash on the next start: the caches
+/// it sizes allocated their full capacity up front, so `i64::MAX` overflowed the
+/// hash table and the restart the update triggers ran straight into it - with
+/// the value already written to the file, every start after that did too.
+pub(crate) const MAX_CACHE_SIZE: i128 = 1_000_000;
+
 /// Something that has to be true of a value whose type already fits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Check {
     /// 1..=65535.
     Port,
-    /// `cache_size`, which may be zero but not negative.
-    NonNegative,
+    /// `cache_size`: zero up to [`MAX_CACHE_SIZE`], never negative.
+    CacheSize,
     /// `ack_timeout`, in seconds: 1..=300.
     AckTimeout,
     /// One of the five level names, in any case.
@@ -151,7 +160,7 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         name: "cache_size",
         section: ConfigSection::General,
         kind: FieldKind::Int,
-        checks: &[Check::NonNegative],
+        checks: &[Check::CacheSize],
         protected: false,
     },
     // -- broker -------------------------------------------------------------

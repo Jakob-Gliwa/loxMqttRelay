@@ -314,8 +314,11 @@ impl<E: Egress> Core<E> {
             do_not_forward: ArcSwapOption::from(do_not_forward.map(Arc::new)),
             topic_whitelist: ArcSwap::from_pointee(config.topic_whitelist),
             whitelist_required: config.whitelist_required,
-            convert_bool_cache: Mutex::new(LruCache::new(cache_size)),
-            normalize_topic_cache: Mutex::new(LruCache::new(cache_size)),
+            // `sparse`, not `new`: `new` allocates the whole capacity up front,
+            // which made a large `cache_size` a crash at startup. These fill
+            // with the topics actually seen, so they never need it in advance.
+            convert_bool_cache: Mutex::new(LruCache::sparse(cache_size)),
+            normalize_topic_cache: Mutex::new(LruCache::sparse(cache_size)),
             shape_cache: Mutex::new(ShapeStore::new()),
             shape_cache_enabled: AtomicBool::new(true),
             topics: config.topics,
@@ -905,6 +908,18 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::testing::*;
+
+    /// A cache size far beyond any real topic count must not cost memory up
+    /// front. It used to: the caches allocated their capacity at construction,
+    /// and `cache_size` close to `i64::MAX` panicked with a hash table capacity
+    /// overflow before the relay had started.
+    #[test]
+    fn a_huge_cache_size_does_not_allocate_or_panic_at_startup() {
+        let mut config = config();
+        config.cache_size = usize::MAX / 2;
+        let core = core(config);
+        assert_eq!(core.normalize_topic("a/b"), "a_b");
+    }
     use super::*;
 
     /// A `/` in a value would add path segments to `jdev/sps/io/{name}/{value}`,
