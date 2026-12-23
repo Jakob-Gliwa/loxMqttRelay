@@ -721,7 +721,9 @@ The Miniserver's own configuration file, for the
 endpoints are not served over the websocket. The request rides on the websocket
 session all the same: it uses the session's TLS settings and serial check,
 and is authenticated with a one-time hash of the session token, so the password
-never crosses the network and nothing read off the wire can be replayed.
+never crosses the network. The Miniserver takes each hash once. Under `off`,
+though, someone who can hold the request back can use its hash for a request of
+their own.
 
 The relay appears in the Miniserver's token list as `loxmqttrelay`. Its client
 UUID is derived per installation rather than shared with every other
@@ -895,6 +897,19 @@ When enabled, the relay will:
 - Update the topic whitelist based on Miniserver inputs
 - Treat that whitelist as mandatory: an empty list forwards nothing
 - Resync when Miniserver configuration changes
+
+**The Miniserver user needs admin rights for this.** The configuration holds
+everything about the installation, and current firmware (17.3.12.11, possibly
+earlier) hands it only to a login with the right to Loxone Config. With
+`sync_with_miniserver = true` the relay asks for that right when it logs in;
+with `false` it does not, and a user without admin rights is enough.
+
+If the user does not have the right, the relay says so in the log and logs in
+without it. Values are still forwarded, by the whitelist already in
+`config.toml`, but on such firmware the sync fails with HTTP status 403 and new
+virtual inputs are not picked up. With an empty whitelist nothing is forwarded.
+Either give the user admin rights in Loxone Config and restart the relay, or
+turn the sync off and maintain `topic_whitelist` yourself.
 
 Caution: This function will assume that every Virtual Input is a possible target for forwarding mqtt messages.
 

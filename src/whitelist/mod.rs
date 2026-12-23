@@ -11,8 +11,10 @@
 //! container. It does that over the live websocket session's TLS settings and
 //! authenticates each request with a one-time hash of the session token, so the
 //! password no longer crosses the network in HTTP Basic Auth and a Miniserver
-//! on 443 is no longer asked for its filesystem over plain HTTP. What is left
-//! here is the part only the relay cares about: which names in that XML count.
+//! on 443 is no longer asked for its filesystem over plain HTTP. Current
+//! firmware wants that token to carry admin rights, which `crate::miniserver`
+//! asks for at the login. What is left here is the part only the relay cares
+//! about: which names in that XML count.
 
 use std::fmt;
 
