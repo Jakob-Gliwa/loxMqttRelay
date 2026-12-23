@@ -28,11 +28,14 @@ use mqtt_glide::{
     Subscription, TlsConfig,
 };
 use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 
 use crate::config::AppConfig;
 use crate::control::ControlSink;
 use crate::error::RelayError;
 use crate::miniserver::LoxEgress;
+use crate::monitoring::{Counter, Health, Monitor, Overall};
 use crate::process::Core;
 use crate::util::{lock_recover, loggable, loggable_bytes};
 
@@ -137,6 +140,26 @@ struct Undelivered {
     reason: DropReason,
 }
 
+/// What became of this session's SUBSCRIBE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Subscriptions {
+    /// The broker has not answered yet.
+    Pending,
+    Complete,
+    /// Some filters were refused, but data still arrives.
+    Incomplete,
+    /// No data filter is in place, although there should be one.
+    Missing,
+}
+
+/// Counted for [`crate::monitoring`].
+#[derive(Debug, Default)]
+pub(crate) struct MqttCounters {
+    pub(crate) received: Counter,
+    pub(crate) dropped_not_connected: Counter,
+    pub(crate) dropped_send_failed: Counter,
+}
+
 /// The live connection, shared by everything that publishes through it: the
 /// message path, the UDP listener and the `config/get` response.
 pub(crate) struct MqttShared {
@@ -146,7 +169,12 @@ pub(crate) struct MqttShared {
     /// The client handle alone does not say this: it outlives every reconnect,
     /// so it only records that [`MqttClient::connect`] once succeeded.
     session_live: AtomicBool,
+    /// Which session this is, counted from one, and what it receives.
+    subscriptions: Mutex<(u64, Subscriptions)>,
+    /// The task that writes the status topic, stopped before the farewell.
+    status_task: Mutex<Option<JoinHandle<()>>>,
     undelivered: Mutex<VecDeque<Undelivered>>,
+    counters: MqttCounters,
 }
 
 impl MqttShared {
@@ -156,7 +184,10 @@ impl MqttShared {
         Self {
             client: ArcSwapOption::empty(),
             session_live: AtomicBool::new(false),
+            subscriptions: Mutex::new((0, Subscriptions::Pending)),
+            status_task: Mutex::new(None),
             undelivered: Mutex::new(VecDeque::with_capacity(UNDELIVERED_RING)),
+            counters: MqttCounters::default(),
         }
     }
 
@@ -222,6 +253,10 @@ impl MqttShared {
         detail: Option<&str>,
         source: Option<SocketAddr>,
     ) {
+        match reason {
+            DropReason::Disconnected => self.counters.dropped_not_connected.inc(),
+            DropReason::SendFailed => self.counters.dropped_send_failed.inc(),
+        }
         let from = match source {
             Some(addr) => format!(" from {addr}"),
             None => String::new(),
@@ -309,10 +344,10 @@ impl MqttShared {
         qos: QoS,
         user_properties: Vec<(String, String)>,
         source: Option<SocketAddr>,
-    ) {
+    ) -> bool {
         let Some(client) = self.live_client() else {
             self.record_drop(&topic, &payload, DropReason::Disconnected, None, source);
-            return;
+            return false;
         };
         // Kept for the error path, where the log needs the same topic and
         // payload. Both clones are a refcount increment, not a copy.
@@ -325,8 +360,12 @@ impl MqttShared {
             user_properties,
         )
         .await;
-        if let Err(e) = result {
-            self.record_failure(&topic, &payload, &e, source);
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                self.record_failure(&topic, &payload, &e, source);
+                false
+            }
         }
     }
 
@@ -350,7 +389,7 @@ impl MqttShared {
             user_properties,
             source,
         )
-        .await
+        .await;
     }
 
     /// The relay's own state on the status topic: retained and acknowledged.
@@ -362,8 +401,9 @@ impl MqttShared {
     ///
     /// The PUBACK wait cannot stall a caller: glide bounds it with its
     /// `ack_timeout` (5s by default) and reports a timeout as an error, which is
-    /// then logged and kept like any other lost publish.
-    pub(crate) async fn publish_status(&self, topic: &str, state: &str) {
+    /// then logged and kept like any other lost publish. Returns whether the
+    /// broker took it.
+    pub(crate) async fn publish_status(&self, topic: &str, state: &str) -> bool {
         self.deliver(
             ByteString::from(topic),
             Bytes::copy_from_slice(state.as_bytes()),
@@ -373,6 +413,30 @@ impl MqttShared {
             None,
         )
         .await
+    }
+
+    /// A new session: nothing is known about its subscriptions yet.
+    fn session_started(&self) {
+        let mut subscriptions = lock_recover(&self.subscriptions);
+        *subscriptions = (subscriptions.0 + 1, Subscriptions::Pending);
+    }
+
+    /// What became of this session's SUBSCRIBE.
+    fn record_subscriptions(&self, subscriptions: Subscriptions) {
+        lock_recover(&self.subscriptions).1 = subscriptions;
+    }
+
+    pub(crate) fn subscriptions(&self) -> Subscriptions {
+        lock_recover(&self.subscriptions).1
+    }
+
+    /// Sessions after the first.
+    pub(crate) fn reconnects(&self) -> u64 {
+        lock_recover(&self.subscriptions).0.saturating_sub(1)
+    }
+
+    pub(crate) fn counters(&self) -> &MqttCounters {
+        &self.counters
     }
 
     /// Fire-and-forget publish for synchronous callers that cannot await.
@@ -425,6 +489,7 @@ impl LifecycleHook for ConnectSignal {
     fn on_lifecycle(&self, phase: &SessionPhase) {
         match phase {
             SessionPhase::Connected { generation, .. } => {
+                self.shared.session_started();
                 self.shared.session_live.store(true, Ordering::Release);
                 info!("MQTT connected (session {generation})");
                 self.notify.notify_one();
@@ -455,7 +520,11 @@ const STATUS_CONNECTED: &str = "Connected";
 const STATUS_DEGRADED: &str = "Degraded";
 const STATUS_DISCONNECTING: &str = "Disconnecting";
 
-/// Report what the broker granted, and decide what the relay may now claim.
+/// How often [`status_loop`] looks, and how long it leaves a refused publish.
+const STATUS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const STATUS_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Report what the broker granted, and sum it up.
 ///
 /// A rejected filter is a hole nothing fills: glide's registry only learns the
 /// filters the broker granted, and a retry would not change an ACL decision. So
@@ -465,7 +534,14 @@ const STATUS_DISCONNECTING: &str = "Disconnecting";
 /// A refusal does not feed the reconnect backoff: it ends no connection, so
 /// there is no redial to slow down, and an ACL change on the broker takes
 /// effect at the next reconnect or restart either way.
-fn review_suback(topics: &[String], reasons: &[SubscribeAckReason]) -> &'static str {
+///
+/// `control` names the relay's own topics. They do not count as data: a relay
+/// that can still be configured but receives nothing is not doing its job.
+fn review_suback(
+    topics: &[String],
+    control: &HashSet<String>,
+    reasons: &[SubscribeAckReason],
+) -> Subscriptions {
     let mut rejected = 0usize;
     for (topic, reason) in topics.iter().zip(reasons) {
         if !is_granted(*reason) {
@@ -489,7 +565,7 @@ fn review_suback(topics: &[String], reasons: &[SubscribeAckReason]) -> &'static 
     }
 
     if rejected == 0 {
-        return STATUS_CONNECTED;
+        return Subscriptions::Complete;
     }
 
     warn!(
@@ -497,7 +573,17 @@ fn review_suback(topics: &[String], reasons: &[SubscribeAckReason]) -> &'static 
          of {STATUS_CONNECTED}",
         topics.len()
     );
-    STATUS_DEGRADED
+    let mut data = topics
+        .iter()
+        .enumerate()
+        .filter(|(_, topic)| !control.contains(*topic))
+        .map(|(index, _)| reasons.get(index).copied().is_some_and(is_granted))
+        .peekable();
+    if data.peek().is_some() && !data.any(|granted| granted) {
+        Subscriptions::Missing
+    } else {
+        Subscriptions::Incomplete
+    }
 }
 
 /// The SUBSCRIBE entry for one filter.
@@ -521,19 +607,57 @@ fn subscription_for(topic: &str, control: &HashSet<String>) -> Subscription {
     }
 }
 
-/// Subscribes and republishes the status topic after every (re)connect.
+/// What the relay may claim. `Down` is `Degraded` here: the status can only be
+/// published while the broker is reachable, so something still works.
+fn status_for(health: &Health) -> &'static str {
+    match health.status() {
+        Overall::Ok => STATUS_CONNECTED,
+        Overall::Degraded | Overall::Down => STATUS_DEGRADED,
+    }
+}
+
+/// Keeps the status topic true, and republishes it on every new session.
+///
+/// The only writer while the relay runs, so that two states cannot overtake
+/// each other. It asks rather than waits to be told: a websocket that dies of a
+/// read timeout or a network error reports no event, only a changed state.
+async fn status_loop(shared: Arc<MqttShared>, status_topic: String, monitor: Arc<Monitor>) {
+    let mut ticker = tokio::time::interval(STATUS_CHECK_INTERVAL);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut reported = None;
+    loop {
+        ticker.tick().await;
+        let (session, subscriptions) = *lock_recover(&shared.subscriptions);
+        if subscriptions == Subscriptions::Pending || !shared.connected() {
+            continue;
+        }
+        let state = status_for(&monitor.health());
+        if reported == Some((session, state)) {
+            continue;
+        }
+        info!("Status: {state}");
+        if shared.publish_status(&status_topic, state).await {
+            reported = Some((session, state));
+        } else {
+            // A broker that refuses the status topic would otherwise be asked,
+            // and the refusal logged, every second.
+            tokio::time::sleep(STATUS_RETRY_DELAY).await;
+        }
+    }
+}
+
+/// Subscribes after every (re)connect.
 ///
 /// Glide restores subscriptions on a reconnect by itself, but only those its
 /// own registry knows, and that registry is filled from the SUBACKs of
 /// application subscribes - so the first pass here is what puts the filters in
 /// place at all. The later passes repeat a SUBSCRIBE glide has already sent,
-/// which the broker treats as a replacement; they are kept because this is also
-/// where the status topic is republished.
+/// which the broker treats as a replacement; they are kept because their answer
+/// is what [`status_loop`] reports for the new session.
 async fn resubscribe_loop(
     shared: Arc<MqttShared>,
     topics: Vec<String>,
     control: HashSet<String>,
-    status_topic: String,
     notify: Arc<Notify>,
 ) {
     loop {
@@ -554,11 +678,11 @@ async fn resubscribe_loop(
             info!("Subscribing to {} topic(s)", filters.len());
             match client.subscribe(filters).await {
                 Ok(reasons) => {
-                    let state = review_suback(&topics, &reasons);
-                    shared.publish_status(&status_topic, state).await;
+                    shared.record_subscriptions(review_suback(&topics, &control, &reasons));
                     break;
                 }
                 Err(e) => {
+                    shared.record_subscriptions(Subscriptions::Missing);
                     // Retried here rather than left to the next reconnect: the
                     // connection is up, so nothing else is going to ask again,
                     // and until a SUBSCRIBE lands the relay receives nothing.
@@ -600,11 +724,13 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// which is the behaviour worth having: the alternative is a growing pile of
 /// detached tasks all writing to the same socket.
 async fn ingress_worker(
+    shared: Arc<MqttShared>,
     mut rx: mpsc::Receiver<InboundMessage>,
     core: Arc<Core<LoxEgress>>,
     control: Arc<dyn ControlSink>,
 ) {
     while let Some(message) = rx.recv().await {
+        shared.counters.received.inc();
         let Some(kind) = core.control_kind(&message.topic) else {
             // Borrowed all the way through: nothing is copied out of the
             // message, and no lock is held across the awaits inside.
@@ -615,6 +741,7 @@ async fn ingress_worker(
             .await
             .is_err()
             {
+                core.counters().messages_timed_out.inc();
                 warn!(
                     "Gave up forwarding '{}' after {}s; the rest of the message was dropped",
                     loggable(&message.topic),
@@ -682,9 +809,10 @@ pub(crate) struct ConnectParams {
     topics: Vec<String>,
     core: Arc<Core<LoxEgress>>,
     control: Arc<dyn ControlSink>,
+    monitor: Arc<Monitor>,
 }
 
-/// Connect, subscribe, and start the two long-lived workers.
+/// Connect, subscribe, and start the three long-lived workers.
 pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError> {
     let ConnectParams {
         shared,
@@ -697,6 +825,7 @@ pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError
         topics,
         core,
         control,
+        monitor,
     } = params;
 
     let (tx, rx) = mpsc::channel::<InboundMessage>(INBOUND_CAPACITY);
@@ -745,14 +874,15 @@ pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError
         .filter(|topic| core.control_kind(topic).is_some())
         .cloned()
         .collect();
-    tokio::spawn(ingress_worker(rx, core, control));
+    tokio::spawn(ingress_worker(Arc::clone(&shared), rx, core, control));
     tokio::spawn(resubscribe_loop(
         Arc::clone(&shared),
         topics,
         control_topics,
-        status_topic,
         notify,
     ));
+    let status = tokio::spawn(status_loop(Arc::clone(&shared), status_topic, monitor));
+    *lock_recover(&shared.status_task) = Some(status);
 
     Ok(())
 }
@@ -765,6 +895,13 @@ pub(crate) async fn connect_with(params: ConnectParams) -> Result<(), RelayError
 /// for the whole shutdown, and a status message nobody is left to receive must
 /// not eat into them.
 pub(crate) async fn disconnect_with(shared: Arc<MqttShared>, status_topic: String) {
+    // Stopped, and waited for, first: it would otherwise report the closing
+    // Miniserver session over the farewell.
+    let status_task = lock_recover(&shared.status_task).take();
+    if let Some(task) = status_task {
+        task.abort();
+        let _ = task.await;
+    }
     if let Some(client) = shared.handle() {
         let farewell = shared.publish_status(&status_topic, STATUS_DISCONNECTING);
         if tokio::time::timeout(FAREWELL_TIMEOUT, farewell)
@@ -787,6 +924,7 @@ impl MqttClient {
         topics: Vec<String>,
         core: Arc<Core<LoxEgress>>,
         control: Arc<dyn ControlSink>,
+        monitor: Arc<Monitor>,
     ) -> ConnectParams {
         ConnectParams {
             shared: Arc::clone(&self.shared),
@@ -799,6 +937,7 @@ impl MqttClient {
             topics,
             core,
             control,
+            monitor,
         }
     }
 
@@ -897,17 +1036,22 @@ mod tests {
         vec!["home/#".to_owned(), "sensor/#".to_owned()]
     }
 
+    fn control() -> HashSet<String> {
+        HashSet::from(["r/config/set".to_owned()])
+    }
+
     #[test]
     fn a_fully_granted_suback_reports_connected() {
         let state = review_suback(
             &topics(),
+            &control(),
             &[
                 SubscribeAckReason::GrantedQos0,
                 SubscribeAckReason::GrantedQos1,
             ],
         );
 
-        assert_eq!(state, STATUS_CONNECTED);
+        assert_eq!(state, Subscriptions::Complete);
     }
 
     /// A filter the broker refused is a hole nothing fills, so the relay must
@@ -918,8 +1062,9 @@ mod tests {
             SubscribeAckReason::TopicFilterInvalid,
             SubscribeAckReason::NotAuthorized,
         ] {
-            let state = review_suback(&topics(), &[SubscribeAckReason::GrantedQos0, refusal]);
-            assert_eq!(state, STATUS_DEGRADED, "{refusal:?}");
+            let reasons = [SubscribeAckReason::GrantedQos0, refusal];
+            let state = review_suback(&topics(), &control(), &reasons);
+            assert_eq!(state, Subscriptions::Incomplete, "{refusal:?}");
         }
     }
 
@@ -927,9 +1072,46 @@ mod tests {
     /// to report a session in which nothing was ever confirmed.
     #[test]
     fn an_unanswered_filter_is_not_taken_for_granted() {
-        let state = review_suback(&topics(), &[SubscribeAckReason::GrantedQos0]);
+        let reasons = [SubscribeAckReason::GrantedQos0];
+        let state = review_suback(&topics(), &control(), &reasons);
 
-        assert_eq!(state, STATUS_DEGRADED);
+        assert_eq!(state, Subscriptions::Incomplete);
+    }
+
+    /// Granted control topics do not make up for refused data: nothing arrives.
+    #[test]
+    fn a_session_without_data_is_told_apart() {
+        use SubscribeAckReason::{GrantedQos0, NotAuthorized};
+        let mut all = topics();
+        all.push("r/config/set".to_owned());
+
+        let review = |reasons: &[SubscribeAckReason]| review_suback(&all, &control(), reasons);
+        assert_eq!(
+            review(&[NotAuthorized, NotAuthorized, GrantedQos0]),
+            Subscriptions::Missing
+        );
+        assert_eq!(
+            review(&[GrantedQos0, GrantedQos0, NotAuthorized]),
+            Subscriptions::Incomplete
+        );
+        // Without a data topic there is none to miss.
+        let only_control = ["r/config/set".to_owned()];
+        assert_eq!(
+            review_suback(&only_control, &control(), &[NotAuthorized]),
+            Subscriptions::Incomplete
+        );
+    }
+
+    /// What was known about one session says nothing about the next.
+    #[test]
+    fn a_new_session_forgets_the_subscriptions() {
+        let shared = MqttShared::new();
+        shared.session_started();
+        shared.record_subscriptions(Subscriptions::Complete);
+        assert_eq!(shared.reconnects(), 0);
+        shared.session_started();
+        assert_eq!(shared.subscriptions(), Subscriptions::Pending);
+        assert_eq!(shared.reconnects(), 1);
     }
 
     // -- reconnect timing ----------------------------------------------------
@@ -1263,6 +1445,7 @@ mod tests {
         let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
         let (tx, rx) = mpsc::channel(8);
         let worker = tokio::spawn(ingress_worker(
+            Arc::new(MqttShared::new()),
             rx,
             core,
             Arc::clone(&sink) as Arc<dyn ControlSink>,

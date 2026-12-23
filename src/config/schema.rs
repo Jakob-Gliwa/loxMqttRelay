@@ -11,7 +11,7 @@
 //! it is written down here - and [`super::tests`] asserts the table and the
 //! structs still agree, which is the part that would otherwise drift.
 
-/// The six tables a configuration file has.
+/// The seven tables a configuration file has.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum ConfigSection {
     General,
@@ -20,6 +20,7 @@ pub enum ConfigSection {
     Topics,
     Processing,
     Udp,
+    Monitoring,
 }
 
 impl ConfigSection {
@@ -31,6 +32,7 @@ impl ConfigSection {
             ConfigSection::Topics => "topics",
             ConfigSection::Processing => "processing",
             ConfigSection::Udp => "udp",
+            ConfigSection::Monitoring => "monitoring",
         }
     }
 
@@ -42,18 +44,20 @@ impl ConfigSection {
             "topics" => ConfigSection::Topics,
             "processing" => ConfigSection::Processing,
             "udp" => ConfigSection::Udp,
+            "monitoring" => ConfigSection::Monitoring,
             _ => return None,
         })
     }
 
-    /// All six, in the order they are written to the file.
-    pub(crate) const ALL: [ConfigSection; 6] = [
+    /// All seven, in the order they are written to the file.
+    pub(crate) const ALL: [ConfigSection; 7] = [
         ConfigSection::General,
         ConfigSection::Broker,
         ConfigSection::Miniserver,
         ConfigSection::Topics,
         ConfigSection::Processing,
         ConfigSection::Udp,
+        ConfigSection::Monitoring,
     ];
 }
 
@@ -132,6 +136,8 @@ pub(crate) enum Check {
     MiniserverTls,
     /// A SHA-256 fingerprint: 64 hex digits, `:` ignored; empty for none.
     Sha256,
+    /// An IP address and a port to listen on.
+    ListenAddress,
 }
 
 /// `miniserver_tls` as the relay compares it: trimmed and lower-cased.
@@ -159,13 +165,15 @@ pub(crate) struct FieldSpec {
     /// Refused over MQTT.
     ///
     /// Validation cannot catch these: every value they take is a valid one.
-    /// Two groups. Endpoints and credentials, because after the restart an
+    /// Three groups. Endpoints and credentials, because after the restart an
     /// update triggers the relay would authenticate somewhere else with the
     /// configured credentials. And the fields that decide who may reach the
     /// Miniserver at all - the whitelist, whether it is synced, and the UDP
     /// sender filter - because loosening them over MQTT would let anyone who
     /// can publish to the control topic, or get one datagram past the filter,
-    /// widen their own access to every input the Miniserver user can reach.
+    /// widen their own access to every input the Miniserver user can reach. And
+    /// the monitoring endpoint, because it has no login: where it listens is
+    /// decided by whoever runs the host.
     pub(crate) protected: bool,
 }
 
@@ -387,6 +395,21 @@ pub(crate) static FIELDS: &[FieldSpec] = &[
         section: ConfigSection::Udp,
         kind: FieldKind::StrList,
         checks: &[],
+        protected: true,
+    },
+    // -- monitoring ---------------------------------------------------------
+    FieldSpec {
+        name: "enabled",
+        section: ConfigSection::Monitoring,
+        kind: FieldKind::Bool,
+        checks: &[],
+        protected: true,
+    },
+    FieldSpec {
+        name: "listen",
+        section: ConfigSection::Monitoring,
+        kind: FieldKind::Str,
+        checks: &[Check::ListenAddress],
         protected: true,
     },
 ];

@@ -126,6 +126,14 @@ pub(crate) fn value_problem(name: &str, checks: &[Check], value: &CfgValue) -> O
                     )
                 }),
             Check::Sha256 => value.as_str().and_then(|s| sha256_problem(name, s)),
+            Check::ListenAddress => value
+                .as_str()
+                .filter(|s| parse_listen(s).is_none())
+                .map(|s| {
+                    format!(
+                        "'{name}' must be an IP address and a port, such as 0.0.0.0:9109, got '{s}'"
+                    )
+                }),
         };
         if problem.is_some() {
             return problem;
@@ -171,6 +179,15 @@ pub(crate) fn parse_sha256(text: &str) -> Option<[u8; 32]> {
         *byte = u8::from_str_radix(pair, 16).ok()?;
     }
     Some(out)
+}
+
+/// An address to listen on. Port 0 is refused: it means "any free port", and
+/// nobody would know which.
+pub(crate) fn parse_listen(text: &str) -> Option<std::net::SocketAddr> {
+    strip_space(text)
+        .parse()
+        .ok()
+        .filter(|address: &std::net::SocketAddr| address.port() != 0)
 }
 
 /// The first unusable pattern in a filter list.

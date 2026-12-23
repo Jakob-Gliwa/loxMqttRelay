@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::AppConfig;
 use crate::error::RelayError;
+use crate::monitoring::Counter;
 use crate::mqtt::{MqttShared, status_topic_for};
 use crate::process::MqttTopics;
 use crate::util::{is_space, lock_recover, loggable, strip_space};
@@ -738,6 +739,20 @@ fn format_properties(properties: &Option<UserProperties>) -> String {
     }
 }
 
+/// What became of the datagrams, for [`crate::monitoring`].
+#[derive(Debug, Default)]
+pub(crate) struct UdpCounters {
+    pub(crate) received: Counter,
+    /// Not from an allowed sender.
+    pub(crate) rejected_sender: Counter,
+    /// Not in the message format.
+    pub(crate) rejected_format: Counter,
+    /// For a topic a datagram may not publish to.
+    pub(crate) rejected_topic: Counter,
+    /// More than the broker connection keeps up with.
+    pub(crate) rejected_backlog: Counter,
+}
+
 /// The datagrams on their way to the broker, and those turned away for lack
 /// of room; see [`MAX_IN_FLIGHT_PUBLISHES`].
 struct Backlog {
@@ -787,6 +802,7 @@ fn handle_datagram(
     shared: &Arc<MqttShared>,
     reserved: &HashSet<String>,
     backlog: &Backlog,
+    counters: &UdpCounters,
     data: &[u8],
     addr: SocketAddr,
 ) {
@@ -796,6 +812,7 @@ fn handle_datagram(
     debug!("UDP IN: {addr}: {}", loggable(&msg));
 
     let Some(parsed) = parse_udp_message(&msg) else {
+        counters.rejected_format.inc();
         return;
     };
     let ParsedMessage {
@@ -806,6 +823,7 @@ fn handle_datagram(
     } = parsed;
 
     if let Some(reason) = topic_refusal(&topic, reserved) {
+        counters.rejected_topic.inc();
         warn!(
             "Dropped UDP datagram from {addr} for '{}': {reason}",
             loggable(&topic)
@@ -826,6 +844,7 @@ fn handle_datagram(
     // Checked last, so only a datagram that would really be published takes a
     // slot, and before the copies below, so a dropped one costs nothing more.
     let Some(permit) = backlog.admit(addr) else {
+        counters.rejected_backlog.inc();
         return;
     };
 
@@ -853,6 +872,7 @@ async fn serve(
     socket: UdpSocket,
     shared: Arc<MqttShared>,
     reserved: HashSet<String>,
+    counters: Arc<UdpCounters>,
     mut filter: SourceFilter,
     mut late_addresses: mpsc::Receiver<HashSet<IpAddr>>,
     shutdown: Arc<Notify>,
@@ -869,8 +889,12 @@ async fn serve(
             Some(allowed) = late_addresses.recv() => filter.adopt(allowed),
             received = socket.recv_from(&mut buf) => match received {
                 Ok((len, addr)) => {
+                    counters.received.inc();
                     if filter.allows(addr.ip()) {
-                        handle_datagram(&shared, &reserved, &backlog, &buf[..len], addr);
+                        let data = &buf[..len];
+                        handle_datagram(&shared, &reserved, &backlog, &counters, data, addr);
+                    } else {
+                        counters.rejected_sender.inc();
                     }
                 }
                 Err(e) => {
@@ -918,6 +942,7 @@ pub(crate) struct UdpServer {
     filter_enabled: bool,
     /// Topics a datagram may not publish to; see [`reserved_topics`].
     reserved: HashSet<String>,
+    counters: Arc<UdpCounters>,
     /// Shared with the `start` future, which is what actually spawns the loop.
     running: Arc<Mutex<Option<Running>>>,
 }
@@ -935,6 +960,7 @@ pub(crate) struct StartParams {
     allowed_sources: Vec<String>,
     filter_enabled: bool,
     reserved: HashSet<String>,
+    counters: Arc<UdpCounters>,
 }
 
 /// Bind the socket, set up the source filter, and start the receive loop.
@@ -947,6 +973,7 @@ pub(crate) async fn start_with(params: StartParams) -> Result<(), RelayError> {
         allowed_sources,
         filter_enabled,
         reserved,
+        counters,
     } = params;
 
     // Binding first would report this as "address already in use", which says
@@ -995,6 +1022,7 @@ pub(crate) async fn start_with(params: StartParams) -> Result<(), RelayError> {
         socket,
         shared,
         reserved,
+        counters,
         filter,
         late_addresses,
         Arc::clone(&shutdown),
@@ -1029,7 +1057,12 @@ impl UdpServer {
             allowed_sources: self.allowed_sources.clone(),
             filter_enabled: self.filter_enabled,
             reserved: self.reserved.clone(),
+            counters: Arc::clone(&self.counters),
         }
+    }
+
+    pub(crate) fn counters(&self) -> Arc<UdpCounters> {
+        Arc::clone(&self.counters)
     }
 
     /// Take the running loop out of the slot and wake it.
@@ -1063,6 +1096,7 @@ impl UdpServer {
             allowed_sources: config.udp.udp_allowed_sources.clone(),
             filter_enabled: config.udp.udp_source_filter_enabled,
             reserved: reserved_topics(&config.general.base_topic),
+            counters: Arc::default(),
             running: Arc::new(Mutex::new(None)),
         }
     }
@@ -1766,6 +1800,7 @@ mod tests {
             &shared,
             &reserved_topics("myrelay/"),
             &Backlog::new(MAX_IN_FLIGHT_PUBLISHES),
+            &UdpCounters::default(),
             b"retain home/status online",
             addr,
         );

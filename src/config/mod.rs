@@ -1,6 +1,6 @@
 //! The configuration file: what is in it, and what may change it.
 //!
-//! Three things live here: the typed model ([`AppConfig`] and its six
+//! Three things live here: the typed model ([`AppConfig`] and its seven
 //! sections), the file itself ([`ConfigStore::load`] and [`ConfigStore::save`]),
 //! and the two ways it is changed at runtime - a `config/set` payload over MQTT
 //! ([`update_fields`]) and the whitelist sync ([`update_section`]).
@@ -161,6 +161,22 @@ pub(crate) struct UdpConfig {
     pub(crate) udp_allowed_sources: Vec<String>,
 }
 
+/// The HTTP endpoint for health checks and metrics; see [`crate::monitoring`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MonitoringConfig {
+    pub(crate) enabled: bool,
+    pub(crate) listen: String,
+}
+
+impl MonitoringConfig {
+    /// Where to listen, or `None` when the endpoint is switched off.
+    pub(crate) fn address(&self) -> Option<std::net::SocketAddr> {
+        self.enabled
+            .then(|| validate::parse_listen(&self.listen))
+            .flatten()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppConfig {
     pub(crate) general: GeneralConfig,
@@ -169,6 +185,7 @@ pub struct AppConfig {
     pub(crate) topics: TopicsConfig,
     pub(crate) processing: ProcessingConfig,
     pub(crate) udp: UdpConfig,
+    pub(crate) monitoring: MonitoringConfig,
 }
 
 impl Default for AppConfig {
@@ -219,6 +236,12 @@ impl Default for AppConfig {
                 udp_source_filter_enabled: true,
                 udp_allowed_sources: Vec::new(),
             },
+            monitoring: MonitoringConfig {
+                enabled: true,
+                // Not 9108: loxInFlux listens there, and with
+                // `network_mode: host` the two share one set of ports.
+                listen: "0.0.0.0:9109".to_owned(),
+            },
         }
     }
 }
@@ -268,6 +291,8 @@ impl AppConfig {
             "udp_in_port" => CfgValue::Int(i128::from(self.udp.udp_in_port)),
             "udp_source_filter_enabled" => CfgValue::Bool(self.udp.udp_source_filter_enabled),
             "udp_allowed_sources" => CfgValue::from_strings(self.udp.udp_allowed_sources.clone()),
+            "enabled" => CfgValue::Bool(self.monitoring.enabled),
+            "listen" => CfgValue::Str(self.monitoring.listen.clone()),
             other => unreachable!("field '{other}' is in the table but not in get_field"),
         }
     }
@@ -317,6 +342,8 @@ impl AppConfig {
             "udp_in_port" => self.udp.udp_in_port = int(&value),
             "udp_source_filter_enabled" => self.udp.udp_source_filter_enabled = flag(&value),
             "udp_allowed_sources" => self.udp.udp_allowed_sources = list(&value),
+            "enabled" => self.monitoring.enabled = flag(&value),
+            "listen" => self.monitoring.listen = text(&value),
             other => unreachable!("field '{other}' is in the table but not in set_field"),
         }
     }

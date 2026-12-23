@@ -6,6 +6,8 @@
 //! own control topics - `config/get`, `config/set` and the restart triggers -
 //! are recognized on the way in and handled by [`control`] instead.
 //!
+//! [`monitoring`] answers over HTTP how all of that is doing.
+//!
 //! [`relay`] owns all of that and decides the order it starts and stops in;
 //! [`config`] is the file it is built from. The binary in `src/main.rs` is a
 //! thin sequencing layer over the two, and `src/launcher.rs` is the small
@@ -30,6 +32,7 @@ pub mod relay;
 mod control;
 mod egress;
 mod miniserver;
+mod monitoring;
 mod mqtt;
 mod process;
 mod signals;
@@ -38,5 +41,6 @@ mod util;
 mod whitelist;
 
 pub use error::RelayError;
+pub use monitoring::healthcheck;
 pub use relay::{Exit, Relay};
 pub use signals::Signals;

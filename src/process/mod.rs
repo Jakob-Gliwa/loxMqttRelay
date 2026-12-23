@@ -20,7 +20,8 @@ use base64::{Engine, engine::general_purpose};
 use log::{debug, error, info, warn};
 use regex::{Regex, RegexSet};
 
-use crate::egress::Egress;
+use crate::egress::{Egress, EgressError};
+use crate::monitoring::Counter;
 use crate::util::{lock_recover, loggable};
 
 pub(crate) mod flatten;
@@ -28,7 +29,7 @@ pub(crate) mod flatten;
 mod regression;
 pub(crate) mod shape;
 
-use shape::{LeafPolicy, PlanNode, Route, ShapeStore};
+use shape::{FilterReason, Filtered, LeafPolicy, PlanNode, Route, ShapeStore};
 
 /// One value on its way out.
 ///
@@ -196,6 +197,7 @@ pub(crate) fn compile_filters(
 }
 
 /// Everything [`Core`] needs at construction.
+#[derive(Clone)]
 pub(crate) struct CoreConfig {
     pub(crate) topics: MqttTopics,
     pub(crate) subscription_filters: Vec<String>,
@@ -245,8 +247,37 @@ pub(crate) fn decode_payload<'a>(topic: &str, payload: &'a [u8]) -> Cow<'a, str>
     }
 }
 
+/// What became of the messages and their values, for [`crate::monitoring`].
+///
+/// Messages and values are counted apart: a message dropped before it was
+/// unpacked has no number of values yet.
+#[derive(Debug, Default)]
+pub(crate) struct ForwardCounters {
+    pub(crate) sent: Counter,
+    pub(crate) filtered_whitelist: Counter,
+    pub(crate) filtered_subscription: Counter,
+    pub(crate) filtered_do_not_forward: Counter,
+    pub(crate) dropped_not_connected: Counter,
+    pub(crate) dropped_send_failed: Counter,
+    /// Values [`command_refusal`] turned away.
+    pub(crate) dropped_not_sendable: Counter,
+    pub(crate) messages_not_connected: Counter,
+    pub(crate) messages_whitelist_empty: Counter,
+    /// Counted by the ingress worker, which is what gives up.
+    pub(crate) messages_timed_out: Counter,
+}
+
+impl ForwardCounters {
+    fn add_filtered(&self, filtered: Filtered) {
+        self.filtered_whitelist.add(filtered.whitelist);
+        self.filtered_subscription.add(filtered.subscription);
+        self.filtered_do_not_forward.add(filtered.do_not_forward);
+    }
+}
+
 pub(crate) struct Core<E: Egress> {
     egress: E,
+    counters: ForwardCounters,
     // Swapped rather than locked: every message reads these and only a config
     // change writes them, so the read side must not pay for a mutex.
     subscription_filters: ArcSwapOption<FilterSet>,
@@ -293,6 +324,7 @@ impl<E: Egress> Core<E> {
 
         Ok(Core {
             egress,
+            counters: ForwardCounters::default(),
             subscription_filters: ArcSwapOption::from(subscription_filters.map(Arc::new)),
             do_not_forward: ArcSwapOption::from(do_not_forward.map(Arc::new)),
             topic_whitelist: ArcSwap::from_pointee(config.topic_whitelist),
@@ -338,6 +370,14 @@ impl<E: Egress> Core<E> {
         debug!("Updating topic whitelist: {set:?}");
         self.topic_whitelist.store(Arc::new(set));
         self.invalidate_shapes();
+    }
+
+    pub(crate) fn counters(&self) -> &ForwardCounters {
+        &self.counters
+    }
+
+    pub(crate) fn whitelist_len(&self) -> usize {
+        self.topic_whitelist.load().len()
     }
 
     pub(crate) fn subscription_filters(&self) -> Vec<String> {
@@ -409,6 +449,7 @@ impl<E: Egress> Core<E> {
         // "no inputs known yet", not "forward everything". Settled here so a
         // retained dump cannot even reach the connection check.
         if self.whitelist_required && self.topic_whitelist.load().is_empty() {
+            self.counters.messages_whitelist_empty.inc();
             debug!(
                 "Dropping '{}': whitelist empty while sync_with_miniserver requires one",
                 loggable(topic)
@@ -420,6 +461,7 @@ impl<E: Egress> Core<E> {
         // no outbox, so during an outage this is the whole message's fate, and
         // saying so once beats a per-value account of the same connection.
         if !self.egress.connected() {
+            self.counters.messages_not_connected.inc();
             warn!(
                 "Dropping '{}': no connection to the Miniserver",
                 loggable(topic)
@@ -433,6 +475,7 @@ impl<E: Egress> Core<E> {
             if let Some(filters) = filters.as_ref()
                 && filters.is_match(topic)
             {
+                self.counters.filtered_subscription.inc();
                 debug!(
                     "Topic '{}' filtered by subscription filter",
                     loggable(topic)
@@ -450,6 +493,7 @@ impl<E: Egress> Core<E> {
                 Route::Cached(shape) => {
                     let mut batch: Batch<'_> = Vec::with_capacity(shape.emits);
                     if shape.emit(message, self.convert_booleans, &mut batch) {
+                        self.counters.add_filtered(shape.filtered);
                         self.deliver(topic, &batch).await;
                         return;
                     }
@@ -500,6 +544,7 @@ impl<E: Egress> Core<E> {
             return false;
         }
         lock_recover(&self.shape_cache).store(topic, Arc::clone(&shape));
+        self.counters.add_filtered(shape.filtered);
         self.deliver(topic, &batch).await;
         true
     }
@@ -510,6 +555,7 @@ impl<E: Egress> Core<E> {
     async fn dom_deliver(&self, topic: &str, message: &str) {
         let flattened = flatten::dom_targets(topic, message, self.expand_json);
         let mut batch: Batch<'_> = Vec::with_capacity(flattened.len());
+        let mut filtered = Filtered::default();
         {
             // Loaded once for the whole message rather than per leaf, and
             // dropped before the first await so the future stays `Send`.
@@ -528,18 +574,21 @@ impl<E: Egress> Core<E> {
                         loggable(target),
                         loggable(&normalized)
                     );
+                    filtered.note(FilterReason::Whitelist);
                     continue;
                 }
                 if let Some(filters) = subscription.as_ref()
                     && filters.is_match(target)
                 {
                     debug!("Topic '{}' filtered by second pass", loggable(target));
+                    filtered.note(FilterReason::Subscription);
                     continue;
                 }
                 if let Some(filters) = do_not_forward.as_ref()
                     && filters.is_match(target)
                 {
                     debug!("Topic '{}' filtered by do_not_forward", loggable(target));
+                    filtered.note(FilterReason::DoNotForward);
                     continue;
                 }
                 let value = if self.convert_booleans {
@@ -554,6 +603,7 @@ impl<E: Egress> Core<E> {
                 }));
             }
         }
+        self.counters.add_filtered(filtered);
         self.deliver(topic, &batch).await;
     }
 
@@ -576,6 +626,7 @@ impl<E: Egress> Core<E> {
                 continue;
             };
             if let Some(reason) = command_refusal(&item.normalized, &item.value) {
+                self.counters.dropped_not_sendable.inc();
                 error!(
                     "Not sending {} (as {})={} to the Miniserver: {reason}",
                     loggable(&item.topic),
@@ -585,9 +636,17 @@ impl<E: Egress> Core<E> {
                 continue;
             }
             let Err(error) = self.egress.send(&item.normalized, &item.value).await else {
+                self.counters.sent.inc();
                 continue;
             };
+            let dropped = match error {
+                EgressError::NotConnected => &self.counters.dropped_not_connected,
+                EgressError::Backpressure | EgressError::Failed(_) => {
+                    &self.counters.dropped_send_failed
+                }
+            };
             if error.aborts_batch() {
+                dropped.add((batch.len() - index) as u64);
                 // Nothing retries these, so name what was lost. One line for the
                 // message instead of one per value - they share the connection,
                 // so they share its fate.
@@ -598,6 +657,7 @@ impl<E: Egress> Core<E> {
                 );
                 return;
             }
+            dropped.inc();
             error!(
                 "Error sending {} (as {})={} to the Miniserver: {error}",
                 loggable(&item.topic),
@@ -650,19 +710,19 @@ impl<E: Egress> LeafPolicy for Core<E> {
         let normalized = flatten::normalize_topic_str(full_topic);
         let whitelist = self.topic_whitelist.load();
         if !self.allowed_by_whitelist(&whitelist, &normalized) {
-            return PlanNode::Drop;
+            return PlanNode::Drop(FilterReason::Whitelist);
         }
         let subscription = self.subscription_filters.load();
         if let Some(filters) = subscription.as_ref()
             && filters.is_match(full_topic)
         {
-            return PlanNode::Drop;
+            return PlanNode::Drop(FilterReason::Subscription);
         }
         let do_not_forward = self.do_not_forward.load();
         if let Some(filters) = do_not_forward.as_ref()
             && filters.is_match(full_topic)
         {
-            return PlanNode::Drop;
+            return PlanNode::Drop(FilterReason::DoNotForward);
         }
         PlanNode::Emit {
             topic: Box::from(full_topic),
@@ -928,6 +988,68 @@ mod tests {
             core.run("dev/x", r#"{"a":1,"b":2}"#).await,
             vec![("dev_x_b".to_string(), "2".to_string())]
         );
+    }
+
+    /// Every value is accounted for once, whichever route carried it: the
+    /// learning message, its replays, and the DOM.
+    #[tokio::test]
+    async fn every_value_is_counted_on_every_route() {
+        let mut cfg = config();
+        cfg.topic_whitelist = ["a", "b", "c", "slash"]
+            .map(|leaf| format!("dev_x_{leaf}"))
+            .into();
+        cfg.do_not_forward = vec!["/b$".to_owned()];
+        cfg.subscription_filters = vec!["/c$".to_owned()];
+        let message = r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"slash":"1/pulse"}"#;
+
+        for plans in [true, false] {
+            let core = core(cfg.clone());
+            core.set_shape_cache_enabled(plans);
+            for _ in 0..3 {
+                core.process_data("dev/x", message).await;
+            }
+            assert_eq!(core.shape_metrics().hits, if plans { 2 } else { 0 });
+
+            let counted = core.counters();
+            assert_eq!(counted.sent.get(), 3, "plans: {plans}");
+            assert_eq!(counted.filtered_do_not_forward.get(), 3, "plans: {plans}");
+            assert_eq!(counted.filtered_subscription.get(), 3, "plans: {plans}");
+            assert_eq!(counted.filtered_whitelist.get(), 6, "plans: {plans}");
+            assert_eq!(counted.dropped_not_sendable.get(), 3, "plans: {plans}");
+        }
+    }
+
+    /// A document that has outgrown its plan is counted by the route that
+    /// carried it in the end, not by the plan that gave up on it.
+    #[tokio::test]
+    async fn a_plan_that_no_longer_fits_counts_nothing() {
+        let mut cfg = config();
+        cfg.do_not_forward = vec!["/b$".to_owned()];
+        let core = core(cfg);
+        core.process_data("dev/x", r#"{"b":1,"a":1}"#).await;
+        core.process_data("dev/x", r#"{"b":1,"a":1,"z":1}"#).await;
+        assert_eq!(core.counters().filtered_do_not_forward.get(), 2);
+        assert_eq!(core.counters().sent.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn lost_messages_and_values_are_counted() {
+        let offline = Core::new(config(), crate::egress::RecordingEgress::disconnected())
+            .expect("valid filters");
+        offline.process_data("dev/x", r#"{"a":1,"b":2}"#).await;
+        assert_eq!(offline.counters().messages_not_connected.get(), 1);
+
+        let mut cfg = config();
+        cfg.whitelist_required = true;
+        let blocked = core(cfg);
+        blocked.process_data("dev/x", "1").await;
+        assert_eq!(blocked.counters().messages_whitelist_empty.get(), 1);
+
+        let failing = core(config());
+        failing.egress().fail_on("dev_x_a");
+        failing.process_data("dev/x", r#"{"a":1,"b":2}"#).await;
+        assert_eq!(failing.counters().dropped_send_failed.get(), 1);
+        assert_eq!(failing.counters().sent.get(), 1);
     }
 
     #[test]

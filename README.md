@@ -272,6 +272,11 @@ docker run -d \
 
 - **Ports**:
   - UDP port (default 11884) for receiving UDP messages
+  - TCP port (default 9109) for [health and metrics](#health-and-metrics); only
+    needed to read them from outside the container
+
+- **Health check**: The image has one built in. `docker ps` shows the container
+  as `unhealthy` while no value can reach the Miniserver
 
 ### Example docker-compose.yml
 
@@ -285,6 +290,7 @@ services:
       - LOG_LEVEL=INFO
     ports:
       - "11884:11884/udp"
+      # - "9109:9109" # health and metrics, no login
     restart: unless-stopped
     stop_grace_period: 10s
 ```
@@ -491,11 +497,9 @@ for 15 seconds or more is redialled within a second when it drops. Once the
 broker has refused the login ten times in a row the relay waits 5 minutes
 between attempts, so wrong credentials do not hit an account lockout every few
 seconds. After every reconnect the relay
-resubscribes and publishes `<base_topic>status`: `Connected` when every filter
-was granted, `Degraded` when any was not. A `SUBSCRIBE` that does not reach the
-broker at all is retried on the spot, backing off from 2 to 60 seconds, because
-the connection is up and nothing else would ask again - until it succeeds the
-relay receives nothing.
+resubscribes. A `SUBSCRIBE` that does not reach the broker at all is retried on
+the spot, backing off from 2 to 60 seconds, because the connection is up and
+nothing else would ask again - until it succeeds the relay receives nothing.
 
 The other direction is no different. A value on its way to the Miniserver is
 not queued either: it is written to the websocket and never acknowledged. If the
@@ -506,6 +510,30 @@ own - see [Websocket Communication](#websocket-communication).
 If a command must not be lost, do not rely on the relay for it: the Miniserver
 should observe the resulting state (e.g. the device's own status topic) and
 repeat the command if the state does not follow.
+
+#### Status
+
+`<base_topic>status` is published after every reconnect to the broker and
+whenever the state changes, within about a second:
+
+| status | meaning |
+|---|---|
+| `Connected` | every subscription is in place, the Miniserver websocket is up, and the last whitelist sync succeeded (if the sync is on) |
+| `Degraded` | one of these is not the case; the log says which |
+| `Disconnecting` | the relay is shutting down |
+
+A sync counts as failed when the configuration could not be loaded or named no
+virtual input. The whitelist from `config.toml` then stays in use, so values may
+still arrive while new inputs are missing. `Degraded` clears with the next
+successful sync, after a reconnect to the Miniserver or a
+[manual one](#trigger-manual-sync).
+
+The same verdict, with the reason, is available over HTTP: see
+[Health and metrics](#health-and-metrics).
+
+A Miniserver that cannot be reached **at startup** is not reported this way: the
+relay exits before it connects to the broker, and the last status stays
+retained.
 
 ### Topic Management
 
@@ -743,6 +771,103 @@ Attention: Do not change `udp_in_port` if you run MQTT Relay from within Docker 
 The socket, the message parser and the sender filter all live in Rust, and a
 datagram is parsed and turned into an MQTT publish entirely on the hot path.
 
+### Health and metrics
+
+The relay answers three paths over plain HTTP:
+
+```toml
+[monitoring]
+enabled = true
+listen = "0.0.0.0:9109"
+```
+
+| path | answer |
+|---|---|
+| `/health` | whether values reach the Miniserver, and if not, why: `200` for `ok` and `degraded`, `503` for `down` |
+| `/live` | `200` as long as the process runs, also while it is still starting |
+| `/metrics` | counters and states in the Prometheus text format |
+
+There is **no login**. The answers name no topics, inputs, addresses or error
+texts, only counts and fixed reason codes, but the port still belongs in your
+own network only. Both settings can be changed in `config.toml` only, not over
+MQTT. If the port is taken, the relay logs an error and runs without the
+endpoint.
+
+`/health` looks like this when the whitelist sync is refused but the last known
+whitelist is still in use:
+
+```json
+{
+  "status": "degraded",
+  "forwarding": true,
+  "checks": {
+    "broker": { "ok": true },
+    "subscriptions": { "ok": true },
+    "miniserver": { "ok": true },
+    "whitelist_sync": {
+      "ok": false,
+      "since": "2026-12-23T16:02:11Z",
+      "reason": "access_denied",
+      "hint": "The Miniserver user needs admin rights for the whitelist sync",
+      "enabled": true,
+      "entries_in_use": 161
+    }
+  }
+}
+```
+
+| situation | HTTP | `status` | [status topic](#status) |
+|---|---|---|---|
+| all is well | 200 | `ok` | `Connected` |
+| the sync failed, values use the last known whitelist | 200 | `degraded` | `Degraded` |
+| the broker refused some subscriptions | 200 | `degraded` | `Degraded` |
+| the broker refused every data subscription | 503 | `down` | `Degraded` |
+| the Miniserver is gone | 503 | `down` | `Degraded` |
+| the sync is on and the whitelist is empty | 503 | `down` | `Degraded` |
+| the broker is gone | 503 | `down` | cannot be published |
+
+#### Container health check
+
+The image runs `loxmqttrelay --healthcheck` every 30 seconds, which asks
+`/health` inside the container; the port does not have to be published for it.
+It fails when the endpoint is switched off, so with `enabled = false` turn the
+check off as well (`healthcheck: { disable: true }` in docker-compose).
+
+Docker itself only reports the state. If something restarts unhealthy
+containers for you, keep in mind that `/health` also fails while the Miniserver
+or the broker is away, which a restart does not cure. The relay reconnects on
+its own.
+
+#### Metrics
+
+All names start with `loxmqttrelay_`.
+
+| metric | meaning |
+|---|---|
+| `broker_connected`, `subscriptions_complete`, `miniserver_connected` | state, 0 or 1 |
+| `whitelist_sync_ok` | whether the last sync succeeded; absent with the sync off |
+| `whitelist_last_sync_timestamp_seconds` | the last successful sync; absent until there is one |
+| `whitelist_entries` | inputs on the whitelist in use |
+| `mqtt_messages_received_total` | MQTT messages received |
+| `mqtt_messages_dropped_total{reason}` | messages lost whole or in part: `miniserver_not_connected`, `whitelist_empty`, `timeout` |
+| `miniserver_values_sent_total` | values handed to the websocket |
+| `values_filtered_total{reason}` | values held back by configuration: `whitelist`, `subscription_filter`, `do_not_forward` |
+| `values_dropped_total{reason}` | values lost while sending: `miniserver_not_connected`, `send_failed`, `not_sendable` |
+| `mqtt_publishes_dropped_total{reason}` | publishes that never reached the broker: `broker_not_connected`, `send_failed` |
+| `udp_datagrams_received_total` | UDP datagrams received |
+| `udp_datagrams_rejected_total{reason}` | datagrams not published: `sender`, `format`, `topic`, `backlog` |
+| `mqtt_reconnects_total`, `miniserver_reconnects_total` | sessions after the first |
+| `whitelist_sync_failures_total` | failed syncs |
+| `miniserver_command_timeouts_total` | commands the Miniserver did not answer in time |
+| `miniserver_keepalive_rtt_seconds` | round trip of the last keepalive; absent until measured |
+| `uptime_seconds`, `build_info{version}` | the process |
+
+`miniserver_values_sent_total` counts what was sent, not what was accepted: the
+relay does not evaluate the Miniserver's answer to a value. A message that
+arrives while the Miniserver is away is dropped before it is unpacked, so it
+counts as one message rather than as its values. Every counter starts at zero
+when the relay restarts, which includes a configuration change over MQTT.
+
 ## Dynamic Configuration Updates
 
 You can update the relay's configuration on the fly using MQTT messages. All topics are prefixed with your configured `base_topic`, which ends in `/` (for example `myrelay/`), so the set topic is `myrelay/config/set`.
@@ -753,7 +878,7 @@ An update is applied in full or not at all. Every field is checked before
 anything is written, and a rejected update is logged and leaves both the running
 configuration and `config.toml` untouched - no restart is triggered either.
 
-Three things are refused:
+Four things are refused:
 
 - **Wrong types and out-of-range values.** `{"ack_timeout": "many"}` is rejected
   instead of being written to the file, and so is an `ack_timeout` above 300.
@@ -771,6 +896,8 @@ Three things are refused:
   your Miniserver at all. Loosening them over MQTT would let anyone who can
   publish to the control topic widen their own access to every input the
   Miniserver user can reach, so they are changed in `config.toml` only.
+- **The monitoring endpoint.** `enabled` and `listen` decide where the relay
+  answers without a login, so they are changed in `config.toml` only as well.
 
 Everything else - subscriptions, `subscription_filters`, `do_not_forward` and
 the processing options - can be changed remotely. The filters can only narrow
@@ -864,6 +991,10 @@ Example response on `{base_topic}config/response`:
         "udp_in_port": 11884,
         "udp_source_filter_enabled": true,
         "udp_allowed_sources": []
+    },
+    "monitoring": {
+        "enabled": true,
+        "listen": "0.0.0.0:9109"
     }
 }
 ```

@@ -66,6 +66,32 @@ pub(crate) trait LeafPolicy {
     fn leaf(&self, full_topic: &str) -> PlanNode;
 }
 
+/// Which filter held a value back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilterReason {
+    Whitelist,
+    Subscription,
+    DoNotForward,
+}
+
+/// How many values of one message each filter held back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Filtered {
+    pub(crate) whitelist: u64,
+    pub(crate) subscription: u64,
+    pub(crate) do_not_forward: u64,
+}
+
+impl Filtered {
+    pub(crate) fn note(&mut self, reason: FilterReason) {
+        match reason {
+            FilterReason::Whitelist => self.whitelist += 1,
+            FilterReason::Subscription => self.subscription += 1,
+            FilterReason::DoNotForward => self.do_not_forward += 1,
+        }
+    }
+}
+
 pub(crate) enum PlanNode {
     /// A value that passed every filter when the plan was learned.
     Emit {
@@ -75,7 +101,7 @@ pub(crate) enum PlanNode {
         slot: usize,
     },
     /// A value the filters drop - still has to be consumed by the scanner.
-    Drop,
+    Drop(FilterReason),
     Object(Vec<(Box<str>, PlanNode)>),
     Array(Vec<PlanNode>),
 }
@@ -83,6 +109,9 @@ pub(crate) enum PlanNode {
 pub(crate) struct Shape {
     root: PlanNode,
     pub(crate) emits: usize,
+    /// What every replay holds back. The verdicts are baked into the plan, so
+    /// counting them once here is what keeps a replayed message countable.
+    pub(crate) filtered: Filtered,
 }
 
 /// A topic's record of refusals, kept only while it has one.
@@ -376,23 +405,25 @@ fn read_leaf<'a>(sc: &mut Scan<'a>, convert: bool) -> Option<Cow<'a, str>> {
 /// leaves here keeps both orders in sync at zero per-message cost - which
 /// matters whenever two paths normalize onto the same miniserver target and the
 /// later write is the one that sticks.
-fn assign_slots(node: &mut PlanNode, next: &mut usize) {
+///
+/// The leaves that do not emit are counted on the way.
+fn assign_slots(node: &mut PlanNode, next: &mut usize, filtered: &mut Filtered) {
     match node {
         PlanNode::Emit { slot, .. } => {
             *slot = *next;
             *next += 1;
         }
-        PlanNode::Drop => {}
+        PlanNode::Drop(reason) => filtered.note(*reason),
         PlanNode::Object(fields) => {
             let mut order: Vec<usize> = (0..fields.len()).collect();
             order.sort_by(|&a, &b| fields[a].0.cmp(&fields[b].0));
             for i in order {
-                assign_slots(&mut fields[i].1, next);
+                assign_slots(&mut fields[i].1, next, filtered);
             }
         }
         PlanNode::Array(items) => {
             for item in items {
-                assign_slots(item, next);
+                assign_slots(item, next, filtered);
             }
         }
     }
@@ -427,7 +458,7 @@ fn exec_node<'a>(
             });
             true
         }
-        PlanNode::Drop => read_leaf(sc, convert).is_some(),
+        PlanNode::Drop(_) => read_leaf(sc, convert).is_some(),
         PlanNode::Object(fields) => {
             if !sc.eat(b'{') {
                 return false;
@@ -500,13 +531,18 @@ pub(crate) fn learn(policy: &impl LeafPolicy, topic: &str, message: &str) -> Opt
         return None;
     }
     let mut emits = 0;
-    assign_slots(&mut root, &mut emits);
+    let mut filtered = Filtered::default();
+    assign_slots(&mut root, &mut emits, &mut filtered);
     debug!(
         "Learned shape for '{}' with {} target(s)",
         loggable(topic),
         emits
     );
-    Some(Shape { root, emits })
+    Some(Shape {
+        root,
+        emits,
+        filtered,
+    })
 }
 
 fn learn_value(
@@ -723,7 +759,7 @@ mod tests {
         impl LeafPolicy for DropFirst {
             fn leaf(&self, full_topic: &str) -> PlanNode {
                 if full_topic.ends_with("/a") {
-                    return PlanNode::Drop;
+                    return PlanNode::Drop(FilterReason::Whitelist);
                 }
                 PlanNode::Emit {
                     topic: Box::from(full_topic),

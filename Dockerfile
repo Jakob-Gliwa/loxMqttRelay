@@ -98,6 +98,13 @@ COPY --from=builder /out/ /usr/local/bin/
 ENV LOG_LEVEL=INFO
 
 EXPOSE 11884/udp
+# /health, /live and /metrics; see [monitoring] in config.toml.
+EXPOSE 9109/tcp
+
+# Asks the relay in this container, so it works without publishing the port. The
+# start period covers the login and the first whitelist sync.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["/usr/local/bin/loxmqttrelay", "--healthcheck"]
 
 # Docker's default, stated so the contract is visible: the relay installs a
 # SIGTERM handler and shuts the MQTT session down before exiting.

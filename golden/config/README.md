@@ -1,6 +1,6 @@
 # The configuration file, specified by example
 
-This directory is the specification for `src/config`: 46 documents and 50
+This directory is the specification for `src/config`: 48 documents and 52
 control-topic updates, each paired with exactly what the relay does with it.
 `src/config/tests.rs` asserts all of it.
 
@@ -31,7 +31,8 @@ Between them they cover every field against every wrong type, both port
 boundaries, the log-level names, blank and unusable regex patterns, unknown
 sections and fields, the fields a remote caller may not touch - endpoints,
 credentials, the Miniserver's TLS mode, serial and certificate key, the broker's TLS
-switch, the whitelist and its sync, and the UDP sender filter - list
+switch, the whitelist and its sync, the UDP sender filter and the monitoring
+endpoint - list
 merging with order-preserving de-duplication, and that a refused batch changes
 nothing.
 

@@ -1,8 +1,9 @@
 //! The command line.
 //!
-//! Two flags. `--log-level` overrides what the file says, and `--config` says
+//! Three flags. `--log-level` overrides what the file says, and `--config` says
 //! which file - which is also what lets the config tests run in parallel
-//! against files of their own.
+//! against files of their own. `--healthcheck` asks a relay that is already
+//! running how it is, and exits.
 
 use std::path::PathBuf;
 
@@ -19,6 +20,10 @@ pub struct Args {
     /// Path to the configuration file
     #[arg(long, default_value = "config/config.toml", env = "CONFIG_PATH")]
     pub config: PathBuf,
+
+    /// Ask the running relay's /health and exit 0 if it is forwarding, 1 if not
+    #[arg(long)]
+    pub healthcheck: bool,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +57,7 @@ mod tests {
         let args = Args::parse_from(["loxmqttrelay"]);
         assert_eq!(args.log_level, None);
         assert_eq!(args.config, PathBuf::from("config/config.toml"));
+        assert!(!args.healthcheck);
     }
 
     #[test]

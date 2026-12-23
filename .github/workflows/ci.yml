@@ -189,6 +189,18 @@ jobs:
             exit 1
           fi
 
+          # The image's HEALTHCHECK goes through the launcher; without a relay
+          # to ask it has to fail, and say that nobody answered.
+          if out="$(docker run --rm -v "$PWD/smoke/config:/app/config" loxmqttrelay:smoke --healthcheck 2>&1)"; then
+            echo "::error::the health check passed without a running relay" >&2
+            exit 1
+          fi
+          echo "$out"
+          if ! grep -q 'no answer from the monitoring endpoint' <<<"$out"; then
+            echo "::error::--healthcheck did not reach the relay binary" >&2
+            exit 1
+          fi
+
       - name: Export digest
         if: github.event_name != 'pull_request'
         run: |

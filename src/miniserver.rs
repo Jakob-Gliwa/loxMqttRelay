@@ -18,13 +18,14 @@ use arc_swap::ArcSwapOption;
 use log::{debug, info, warn};
 use loxwebsocket::{
     ClientEvent, ConnState, ConnectConfig, Error as LoxError, ExpiredCertificates, LoxClient,
-    LoxHandler, LoxoneCloudOptions, TlsMode,
+    LoxHandler, LoxMetrics, LoxoneCloudOptions, TlsMode,
 };
 use tokio::sync::mpsc;
 
 use crate::config::{AppConfig, MiniserverConfig};
 use crate::egress::{Egress, EgressError};
 use crate::error::RelayError;
+use crate::monitoring::{Counter, unix_seconds};
 use crate::util::{lock_recover, loggable};
 use crate::whitelist::SyncError;
 
@@ -57,10 +58,59 @@ struct Undelivered {
     reason: String,
 }
 
+/// What there is of a session with the Miniserver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MiniserverLink {
+    /// None yet, or none any more because the relay is stopping.
+    NotStarted,
+    Connected,
+    /// Lost, and being restored.
+    Reconnecting,
+    /// Lost for good: the crate stops when only a person can fix it.
+    GaveUp,
+}
+
+/// Why the last whitelist sync brought nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncProblem {
+    AccessDenied,
+    NotConnected,
+    LoadFailed,
+    Unreadable,
+    NoInputs,
+}
+
+impl From<&SyncError> for SyncProblem {
+    fn from(error: &SyncError) -> Self {
+        match error {
+            SyncError::NotConnected => SyncProblem::NotConnected,
+            SyncError::Fetch(
+                LoxError::AdminAccessDenied
+                | LoxError::HttpStatus {
+                    status: 401 | 403, ..
+                },
+            ) => SyncProblem::AccessDenied,
+            SyncError::Fetch(_) => SyncProblem::LoadFailed,
+            SyncError::Xml(_) => SyncProblem::Unreadable,
+        }
+    }
+}
+
+/// How the whitelist sync stands. Times are in seconds since 1970.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SyncState {
+    pub(crate) last_success: Option<i64>,
+    /// Since when it has been failing, and why it failed last.
+    pub(crate) failing: Option<(i64, SyncProblem)>,
+}
+
 /// The websocket session, shared between [`MiniserverClient`] and the
 /// [`LoxEgress`] the processing core sends through.
 pub(crate) struct MsShared {
     client: ArcSwapOption<LoxClient<RelayHandler>>,
+    /// Stays at its default with the sync switched off.
+    sync: std::sync::Mutex<SyncState>,
+    sync_failures: Counter,
     undelivered: std::sync::Mutex<VecDeque<Undelivered>>,
 }
 
@@ -68,6 +118,8 @@ impl MsShared {
     pub(crate) fn new() -> Self {
         MsShared {
             client: ArcSwapOption::empty(),
+            sync: std::sync::Mutex::default(),
+            sync_failures: Counter::default(),
             undelivered: std::sync::Mutex::new(VecDeque::with_capacity(UNDELIVERED_RING)),
         }
     }
@@ -75,6 +127,46 @@ impl MsShared {
     /// Whether a websocket session is up right now.
     pub(crate) fn connected(&self) -> bool {
         self.state() == ConnState::Connected
+    }
+
+    pub(crate) fn link(&self) -> MiniserverLink {
+        match self.client.load_full().map(|client| client.state()) {
+            None => MiniserverLink::NotStarted,
+            Some(ConnState::Connected) => MiniserverLink::Connected,
+            Some(ConnState::Connecting | ConnState::Reconnecting) => MiniserverLink::Reconnecting,
+            Some(ConnState::Closed) => MiniserverLink::GaveUp,
+        }
+    }
+
+    /// What the crate counted on this session and the ones before it.
+    pub(crate) fn client_metrics(&self) -> Option<LoxMetrics> {
+        self.client.load_full().map(|client| client.metrics())
+    }
+
+    pub(crate) fn record_sync(&self, outcome: Result<(), SyncProblem>) {
+        let mut sync = lock_recover(&self.sync);
+        match outcome {
+            Ok(()) => {
+                *sync = SyncState {
+                    last_success: Some(unix_seconds()),
+                    failing: None,
+                };
+            }
+            Err(problem) => {
+                self.sync_failures.inc();
+                // The first failure in a row says since when; the last says why.
+                let since = sync.failing.map_or_else(unix_seconds, |(since, _)| since);
+                sync.failing = Some((since, problem));
+            }
+        }
+    }
+
+    pub(crate) fn sync_state(&self) -> SyncState {
+        *lock_recover(&self.sync)
+    }
+
+    pub(crate) fn sync_failures(&self) -> &Counter {
+        &self.sync_failures
     }
 
     fn state(&self) -> ConnState {
