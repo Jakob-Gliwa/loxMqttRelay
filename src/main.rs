@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::Parser as _;
 use log::{error, info};
 
-use loxmqttrelay::{Exit, Relay, Signals, cli, config, logging};
+use loxmqttrelay::{Exit, Relay, Signals, cli, config, healthcheck, logging};
 
 /// musl's malloc takes one global lock per allocation; see the note on the
 /// `mimalloc` dependency in Cargo.toml for what that cost on the hot path.
@@ -33,6 +33,17 @@ fn main() {
         // Every problem has already been reported, one line each.
         Err(_) => std::process::exit(1),
     };
+
+    if args.healthcheck {
+        match healthcheck(&config.snapshot()) {
+            Ok(answer) => println!("{answer}"),
+            Err(problem) => {
+                eprintln!("{problem}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     loxmqttrelay::banner::log_runtime_environment(&config.snapshot(), &args.config);
 

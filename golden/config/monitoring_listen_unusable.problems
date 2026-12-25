@@ -1,0 +1,2 @@
+[monitoring] 'enabled' expects bool, got str
+[monitoring] 'listen' must be an IP address and a port, such as 0.0.0.0:9109, got '9109'

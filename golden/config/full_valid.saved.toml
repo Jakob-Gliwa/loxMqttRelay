@@ -39,3 +39,7 @@ convert_booleans = true
 udp_in_port = 11884
 udp_source_filter_enabled = true
 udp_allowed_sources = ["10.0.0.1", "sensor.local"]
+
+[monitoring]
+enabled = true
+listen = "0.0.0.0:9109"

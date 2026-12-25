@@ -18,13 +18,14 @@ use arc_swap::ArcSwapOption;
 use log::{debug, info, warn};
 use loxwebsocket::{
     ClientEvent, ConnState, ConnectConfig, Error as LoxError, ExpiredCertificates, LoxClient,
-    LoxHandler, LoxoneCloudOptions, TlsMode,
+    LoxHandler, LoxMetrics, LoxoneCloudOptions, TlsMode,
 };
 use tokio::sync::mpsc;
 
 use crate::config::{AppConfig, MiniserverConfig};
 use crate::egress::{Egress, EgressError};
 use crate::error::RelayError;
+use crate::monitoring::{Counter, unix_seconds};
 use crate::util::{lock_recover, loggable};
 use crate::whitelist::SyncError;
 
@@ -57,10 +58,59 @@ struct Undelivered {
     reason: String,
 }
 
+/// What there is of a session with the Miniserver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MiniserverLink {
+    /// None yet, or none any more because the relay is stopping.
+    NotStarted,
+    Connected,
+    /// Lost, and being restored.
+    Reconnecting,
+    /// Lost for good: the crate stops when only a person can fix it.
+    GaveUp,
+}
+
+/// Why the last whitelist sync brought nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncProblem {
+    AccessDenied,
+    NotConnected,
+    LoadFailed,
+    Unreadable,
+    NoInputs,
+}
+
+impl From<&SyncError> for SyncProblem {
+    fn from(error: &SyncError) -> Self {
+        match error {
+            SyncError::NotConnected => SyncProblem::NotConnected,
+            SyncError::Fetch(
+                LoxError::AdminAccessDenied
+                | LoxError::HttpStatus {
+                    status: 401 | 403, ..
+                },
+            ) => SyncProblem::AccessDenied,
+            SyncError::Fetch(_) => SyncProblem::LoadFailed,
+            SyncError::Xml(_) => SyncProblem::Unreadable,
+        }
+    }
+}
+
+/// How the whitelist sync stands. Times are in seconds since 1970.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SyncState {
+    pub(crate) last_success: Option<i64>,
+    /// Since when it has been failing, and why it failed last.
+    pub(crate) failing: Option<(i64, SyncProblem)>,
+}
+
 /// The websocket session, shared between [`MiniserverClient`] and the
 /// [`LoxEgress`] the processing core sends through.
 pub(crate) struct MsShared {
     client: ArcSwapOption<LoxClient<RelayHandler>>,
+    /// Stays at its default with the sync switched off.
+    sync: std::sync::Mutex<SyncState>,
+    sync_failures: Counter,
     undelivered: std::sync::Mutex<VecDeque<Undelivered>>,
 }
 
@@ -68,6 +118,8 @@ impl MsShared {
     pub(crate) fn new() -> Self {
         MsShared {
             client: ArcSwapOption::empty(),
+            sync: std::sync::Mutex::default(),
+            sync_failures: Counter::default(),
             undelivered: std::sync::Mutex::new(VecDeque::with_capacity(UNDELIVERED_RING)),
         }
     }
@@ -75,6 +127,46 @@ impl MsShared {
     /// Whether a websocket session is up right now.
     pub(crate) fn connected(&self) -> bool {
         self.state() == ConnState::Connected
+    }
+
+    pub(crate) fn link(&self) -> MiniserverLink {
+        match self.client.load_full().map(|client| client.state()) {
+            None => MiniserverLink::NotStarted,
+            Some(ConnState::Connected) => MiniserverLink::Connected,
+            Some(ConnState::Connecting | ConnState::Reconnecting) => MiniserverLink::Reconnecting,
+            Some(ConnState::Closed) => MiniserverLink::GaveUp,
+        }
+    }
+
+    /// What the crate counted on this session and the ones before it.
+    pub(crate) fn client_metrics(&self) -> Option<LoxMetrics> {
+        self.client.load_full().map(|client| client.metrics())
+    }
+
+    pub(crate) fn record_sync(&self, outcome: Result<(), SyncProblem>) {
+        let mut sync = lock_recover(&self.sync);
+        match outcome {
+            Ok(()) => {
+                *sync = SyncState {
+                    last_success: Some(unix_seconds()),
+                    failing: None,
+                };
+            }
+            Err(problem) => {
+                self.sync_failures.inc();
+                // The first failure in a row says since when; the last says why.
+                let since = sync.failing.map_or_else(unix_seconds, |(since, _)| since);
+                sync.failing = Some((since, problem));
+            }
+        }
+    }
+
+    pub(crate) fn sync_state(&self) -> SyncState {
+        *lock_recover(&self.sync)
+    }
+
+    pub(crate) fn sync_failures(&self) -> &Counter {
+        &self.sync_failures
     }
 
     fn state(&self) -> ConnState {
@@ -261,7 +353,8 @@ async fn lifecycle_worker(
             ),
             // Since loxwebsocket 0.4 this also ends a session the Miniserver
             // will not take back on its own: a disabled user, a required
-            // password change or MFA. The crate logs which one.
+            // password change, MFA, or admin rights the user has lost since the
+            // start. The crate logs which one.
             ClientEvent::Closed => warn!(
                 "Miniserver websocket gave up reconnecting; writes are dropped until the relay \
                  is restarted"
@@ -491,6 +584,11 @@ pub(crate) struct MiniserverClient {
     endpoint: Endpoint,
     user: String,
     password: String,
+    /// Whether to log in with the right to Loxone Config, which downloading the
+    /// configuration takes since firmware 17.3.12.11 at the latest. Only the
+    /// whitelist sync needs it, so it follows `sync_with_miniserver`: a token
+    /// with admin rights is not something to hold without a use for it.
+    admin_access: bool,
 }
 
 impl MiniserverClient {
@@ -500,49 +598,92 @@ impl MiniserverClient {
 }
 
 /// Open the websocket and start the lifecycle worker.
+///
+/// A user without admin rights still gets a session. The crate fails the login
+/// when it asked for them in vain, but forwarding values does not need them -
+/// only the sync does, and that has a whitelist in the file to fall back on. So
+/// the relay logs in again without them rather than not start at all.
 pub(crate) async fn connect_with(
     miniserver: &MiniserverClient,
     resync: Arc<dyn crate::signals::ResyncTrigger>,
 ) -> Result<(), RelayError> {
-    let cfg = miniserver.connect_config();
-    let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_DEPTH);
-    tokio::spawn(lifecycle_worker(events_rx, resync));
-
+    let cfg = miniserver.connect_config(miniserver.admin_access);
     info!(
         "Connecting to the Miniserver websocket at {}",
         cfg.loxone_url
     );
-    let client = LoxClient::connect(cfg, RelayHandler { events: events_tx })
-        .await
-        .map_err(|e| {
-            let mut detail = explain_connect_error(&e);
-            // `auto` only ever dials TLS on 443, so finding nothing there -
-            // a Generation 1 Miniserver, a forwarded port - is the usual
-            // cause of these. A refused login or a certificate is not.
-            let unreachable = matches!(
-                e,
-                LoxError::Io(_)
-                    | LoxError::Http(_)
-                    | LoxError::WebSocket(_)
-                    | LoxError::Timeout(_)
-                    | LoxError::Closed(_)
+    let opened = match open(cfg).await {
+        Err(e) if miniserver.admin_access && admin_rights_refused(&e) => {
+            warn!(
+                "Logging in with admin rights failed: {e}. Trying again without them: values are \
+                 forwarded all the same, but 'sync_with_miniserver' needs a Miniserver user with \
+                 admin rights on current firmware. Without one the whitelist may stay as it is in \
+                 the configuration file"
             );
-            if miniserver.endpoint.auto && unreachable {
-                detail.push_str(
-                    " (under 'miniserver_tls = \"auto\"' the relay connects over TLS on 443 \
-                     only; a Generation 1 Miniserver needs 'miniserver_tls = \"off\"', a \
-                     different TLS port an explicit mode such as \"loxonecloud\")",
-                );
-            }
-            RelayError::Miniserver(detail)
-        })?;
+            open(miniserver.connect_config(false)).await
+        }
+        opened => opened,
+    };
+    let (client, events) = opened.map_err(|e| connect_failure(&miniserver.endpoint, &e))?;
+    tokio::spawn(lifecycle_worker(events, resync));
     miniserver.shared.client.store(Some(Arc::new(client)));
     Ok(())
 }
 
+/// One attempt at a session, with the lifecycle events it reports.
+///
+/// The events wait in the channel until there is a session to have a
+/// [`lifecycle_worker`] for. A failed attempt reports `Closed` as well, and
+/// logging that would tell the operator to restart a relay that is about to try
+/// again, or about to stop with the actual reason.
+async fn open(
+    cfg: ConnectConfig,
+) -> Result<(LoxClient<RelayHandler>, mpsc::Receiver<ClientEvent>), LoxError> {
+    let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_DEPTH);
+    let client = LoxClient::connect(cfg, RelayHandler { events: events_tx }).await?;
+    Ok((client, events_rx))
+}
+
+/// Whether a login failed over the admin rights it asked for.
+///
+/// 403 is ambiguous: it is also what a user locked after failed logins gets. One
+/// more attempt settles which, and does not count against the user, since a
+/// wrong password is a 401.
+fn admin_rights_refused(error: &LoxError) -> bool {
+    matches!(
+        error,
+        LoxError::AdminAccessDenied | LoxError::CredentialsRejected { code: 403 }
+    )
+}
+
+/// The startup error for a connection that did not come about.
+fn connect_failure(endpoint: &Endpoint, error: &LoxError) -> RelayError {
+    let mut detail = explain_connect_error(error);
+    // `auto` only ever dials TLS on 443, so finding nothing there - a
+    // Generation 1 Miniserver, a forwarded port - is the usual cause of these.
+    // A refused login or a certificate is not.
+    let unreachable = matches!(
+        error,
+        LoxError::Io(_)
+            | LoxError::Http(_)
+            | LoxError::WebSocket(_)
+            | LoxError::Timeout(_)
+            | LoxError::Closed(_)
+    );
+    if endpoint.auto && unreachable {
+        detail.push_str(
+            " (under 'miniserver_tls = \"auto\"' the relay connects over TLS on 443 only; a \
+             Generation 1 Miniserver needs 'miniserver_tls = \"off\"', a different TLS port an \
+             explicit mode such as \"loxonecloud\")",
+        );
+    }
+    RelayError::Miniserver(detail)
+}
+
 impl MiniserverClient {
-    pub(crate) fn connect_config(&self) -> ConnectConfig {
+    fn connect_config(&self, admin_access: bool) -> ConnectConfig {
         ConnectConfig {
+            admin_access,
             tls: self.endpoint.tls.clone(),
             allow_plaintext: self.endpoint.plaintext,
             // The relay writes, it does not listen: without the event table
@@ -613,6 +754,7 @@ impl MiniserverClient {
             endpoint,
             user: miniserver.miniserver_user.clone(),
             password: miniserver.miniserver_pass.clone(),
+            admin_access: miniserver.sync_with_miniserver,
         })
     }
 }
@@ -784,6 +926,38 @@ mod tests {
             explain_connect_error(&LoxError::NotConnected),
             LoxError::NotConnected.to_string()
         );
+    }
+
+    /// Admin rights are asked for exactly when the sync needs them, and the
+    /// second attempt can leave them out.
+    #[test]
+    fn admin_rights_follow_the_sync() {
+        for sync in [true, false] {
+            let mut config = AppConfig::default();
+            config.miniserver.sync_with_miniserver = sync;
+            let client = MiniserverClient::build(&config).expect("a usable default");
+            assert_eq!(client.admin_access, sync);
+            assert_eq!(
+                client.connect_config(client.admin_access).admin_access,
+                sync
+            );
+            assert!(!client.connect_config(false).admin_access);
+        }
+    }
+
+    /// Only a refusal over rights is worth a login without them. A wrong
+    /// password would be sent twice, and bring the user closer to a lockout.
+    #[test]
+    fn only_refused_rights_are_worth_a_second_login() {
+        assert!(admin_rights_refused(&LoxError::AdminAccessDenied));
+        assert!(admin_rights_refused(&LoxError::CredentialsRejected {
+            code: 403
+        }));
+        assert!(!admin_rights_refused(&LoxError::CredentialsRejected {
+            code: 401
+        }));
+        assert!(!admin_rights_refused(&LoxError::UserDisabled));
+        assert!(!admin_rights_refused(&LoxError::Timeout("x".to_owned())));
     }
 
     /// Without a connection a write must be refused rather than queued, and it

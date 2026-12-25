@@ -102,6 +102,7 @@ mod tests {
         Args {
             log_level,
             config: PathBuf::from(config),
+            healthcheck: false,
         }
     }
 

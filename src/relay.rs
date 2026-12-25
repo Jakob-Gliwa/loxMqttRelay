@@ -7,9 +7,12 @@
 //! awaited rather than spawned, because a failed bind has to abort the start
 //! instead of vanishing into a discarded task and leaving a relay that looks
 //! healthy and forwards nothing.
+//!
+//! The monitoring endpoint comes before all of that, because a start that hangs
+//! is one of the things it is there to show.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use log::{debug, error, info, warn};
 use tokio::sync::watch;
@@ -18,11 +21,13 @@ use crate::config::value::CfgValue;
 use crate::config::{ConfigSection, ConfigStore, ListMode};
 use crate::control::{ControlHandler, ControlSink};
 use crate::error::RelayError;
-use crate::miniserver::{LoxEgress, MiniserverClient};
+use crate::miniserver::{LoxEgress, MiniserverClient, SyncProblem};
+use crate::monitoring::{self, Monitor};
 use crate::mqtt::MqttClient;
 use crate::process::{Core, CoreConfig, MqttTopics};
 use crate::signals::{Signals, StopReason};
 use crate::udp::UdpServer;
+use crate::util::lock_recover;
 use crate::whitelist;
 
 /// What the caller should do once the relay has stopped.
@@ -42,6 +47,8 @@ pub struct Relay {
     core: Arc<Core<LoxEgress>>,
     topics: MqttTopics,
     signals: Signals,
+    monitor: Arc<Monitor>,
+    monitoring: Mutex<Option<monitoring::Server>>,
     udp_running: AtomicBool,
     shutdown_done: AtomicBool,
 }
@@ -73,15 +80,25 @@ impl Relay {
             },
             LoxEgress::new(miniserver.shared()),
         )?;
+        let core = Arc::new(core);
+        let monitor = Arc::new(Monitor::new(
+            mqtt.shared(),
+            miniserver.shared(),
+            Arc::clone(&core),
+            udp.counters(),
+            snapshot.miniserver.sync_with_miniserver,
+        ));
 
         Ok(Relay {
             config,
             mqtt,
             miniserver,
             udp,
-            core: Arc::new(core),
+            core,
             topics,
             signals,
+            monitor,
+            monitoring: Mutex::new(None),
             udp_running: AtomicBool::new(false),
             shutdown_done: AtomicBool::new(false),
         })
@@ -93,6 +110,7 @@ impl Relay {
         mut stop_rx: watch::Receiver<Option<StopReason>>,
     ) -> Result<Exit, RelayError> {
         self.install_signal_handlers();
+        self.start_monitoring().await;
 
         // The resync worker has to be listening before the websocket connects,
         // or the reconnect that follows a failed first attempt would ask for a
@@ -149,6 +167,7 @@ impl Relay {
             subscriptions,
             Arc::clone(&self.core),
             control,
+            Arc::clone(&self.monitor),
         ))
         .await?;
 
@@ -172,6 +191,27 @@ impl Relay {
             self.core.do_not_forward_patterns()
         );
         Ok(())
+    }
+
+    /// Open the monitoring endpoint, if it is switched on.
+    ///
+    /// A port that is taken is reported and lived with: the endpoint watches
+    /// the relay, so it must not be what keeps it from forwarding.
+    async fn start_monitoring(&self) {
+        let Some(address) = self.config.snapshot().monitoring.address() else {
+            info!("Monitoring endpoint is switched off");
+            return;
+        };
+        match monitoring::start(address, Arc::clone(&self.monitor)).await {
+            Ok(server) => {
+                *lock_recover(&self.monitoring) = Some(server);
+                info!("Monitoring on http://{address}: /health, /live, /metrics");
+            }
+            Err(e) => error!(
+                "Cannot open the monitoring endpoint on {address}: {e}. The relay runs without \
+                 it; choose another 'listen' in [monitoring], or set 'enabled = false'"
+            ),
+        }
     }
 
     /// Write the serial the first connection learned to the file.
@@ -222,6 +262,12 @@ impl Relay {
             crate::udp::stop_with(self.udp.signal_stop()).await;
         }
         crate::mqtt::disconnect_with(self.mqtt.shared(), self.mqtt.status_topic()).await;
+        // Before the websocket: a request being answered may hold its client,
+        // which would keep the token from being killed.
+        let monitoring = lock_recover(&self.monitoring).take();
+        if let Some(server) = monitoring {
+            server.stop().await;
+        }
         self.miniserver.shared().shutdown().await;
         self.report_losses();
         self.report_shape_cache();
@@ -282,6 +328,13 @@ impl Relay {
     /// and deciding what it means are different jobs.
     fn apply_whitelist(&self, fetched: Result<Vec<String>, whitelist::SyncError>) {
         let initial = self.config.snapshot().topics.topic_whitelist;
+        // An empty list counts as failed: it is not what was asked for, and the
+        // one in use may be out of date.
+        self.miniserver.shared().record_sync(match &fetched {
+            Ok(inputs) if inputs.is_empty() => Err(SyncProblem::NoInputs),
+            Ok(_) => Ok(()),
+            Err(e) => Err(SyncProblem::from(e)),
+        });
         match fetched {
             Ok(inputs) if inputs.is_empty() => {
                 // An empty extract would install a fail-closed gate and stop
@@ -582,6 +635,31 @@ mod tests {
             !dir.join("config.toml").exists(),
             "a failed sync wrote the file"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The status topic and `/health` go by this: a sync that changed nothing
+    /// is reported until one succeeds, with the reason of the last failure.
+    #[test]
+    fn a_sync_that_brought_nothing_is_remembered_until_one_does() {
+        let (relay, dir) = relay_with(synced());
+        let shared = relay.miniserver.shared();
+        let failing = || shared.sync_state().failing.map(|(_, why)| why);
+        assert_eq!(failing(), None);
+
+        relay.apply_whitelist(Err(whitelist::SyncError::NotConnected));
+        assert_eq!(failing(), Some(SyncProblem::NotConnected));
+        let denied = loxwebsocket::Error::HttpStatus {
+            status: 403,
+            message: "GET /dev/fslist/prog/".to_owned(),
+        };
+        relay.apply_whitelist(Err(denied.into()));
+        assert_eq!(failing(), Some(SyncProblem::AccessDenied));
+        relay.apply_whitelist(Ok(vec!["something".to_owned()]));
+        assert_eq!(failing(), None);
+        relay.apply_whitelist(Ok(Vec::new()));
+        assert_eq!(failing(), Some(SyncProblem::NoInputs));
+        assert_eq!(shared.sync_failures().get(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
