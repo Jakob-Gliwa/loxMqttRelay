@@ -17,13 +17,18 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use log::debug;
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{Monitor, Overall};
 use crate::config::AppConfig;
 
-/// Connections served at once; the next ones wait in the kernel.
-const MAX_CONNECTIONS: usize = 64;
+/// Connections from other hosts served at once; one more is closed unanswered.
+const MAX_REMOTE_CONNECTIONS: usize = 64;
+
+/// The same for this host, counted apart so that nothing on the network can
+/// keep [`healthcheck`] waiting.
+const MAX_LOCAL_CONNECTIONS: usize = 8;
 
 /// How long one connection may take from accept to close.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -64,24 +69,58 @@ pub(crate) async fn start(address: SocketAddr, monitor: Arc<Monitor>) -> io::Res
     })
 }
 
+/// Who may be served right now.
+struct Slots {
+    local: Arc<Semaphore>,
+    remote: Arc<Semaphore>,
+}
+
+impl Slots {
+    fn new() -> Self {
+        Self {
+            local: Arc::new(Semaphore::new(MAX_LOCAL_CONNECTIONS)),
+            remote: Arc::new(Semaphore::new(MAX_REMOTE_CONNECTIONS)),
+        }
+    }
+
+    /// A slot for a connection from `peer` to our address `ours`, if one is
+    /// free. A peer with our own address is this host as much as loopback is.
+    fn admit(&self, peer: IpAddr, ours: IpAddr) -> Option<OwnedSemaphorePermit> {
+        let peer = peer.to_canonical();
+        let slots = if peer.is_loopback() || peer == ours.to_canonical() {
+            &self.local
+        } else {
+            &self.remote
+        };
+        Arc::clone(slots).try_acquire_owned().ok()
+    }
+}
+
 async fn serve(listener: TcpListener, monitor: Arc<Monitor>) {
     // Owned by this task, so that stopping it ends the connections as well.
     let mut connections = JoinSet::new();
+    let slots = Slots::new();
     loop {
         while connections.try_join_next().is_some() {}
-        if connections.len() >= MAX_CONNECTIONS {
-            connections.join_next().await;
-        }
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
             Err(e) => {
                 debug!("Monitoring endpoint could not accept a connection: {e}");
                 tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
                 continue;
             }
         };
+        let slot = stream
+            .local_addr()
+            .ok()
+            .and_then(|ours| slots.admit(peer.ip(), ours.ip()));
+        let Some(slot) = slot else {
+            debug!("Monitoring endpoint is busy, closing a connection from {peer}");
+            continue;
+        };
         let monitor = Arc::clone(&monitor);
         connections.spawn(async move {
+            let _slot = slot;
             let service = service_fn(move |request| {
                 let response = respond(&request, &monitor);
                 async move { Ok::<_, Infallible>(response) }
@@ -226,6 +265,25 @@ mod tests {
         assert_eq!(status(Method::HEAD, "/metrics"), 200);
         assert_eq!(status(Method::GET, "/"), 404);
         assert_eq!(status(Method::POST, "/health"), 405);
+    }
+
+    #[test]
+    fn other_hosts_cannot_take_the_slots_of_this_one() {
+        let ip = |text: &str| text.parse::<IpAddr>().expect("an address");
+        let slots = Slots::new();
+        let ours = ip("192.0.2.7");
+
+        let crowd: Vec<_> = (0..MAX_REMOTE_CONNECTIONS)
+            .map(|_| slots.admit(ip("192.0.2.99"), ours).expect("a free slot"))
+            .collect();
+        assert!(slots.admit(ip("192.0.2.100"), ours).is_none());
+
+        for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "192.0.2.7"] {
+            assert!(slots.admit(ip(peer), ours).is_some(), "{peer}");
+        }
+
+        drop(crowd);
+        assert!(slots.admit(ip("192.0.2.100"), ours).is_some());
     }
 
     #[test]
