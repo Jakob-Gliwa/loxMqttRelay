@@ -1,6 +1,6 @@
 [package]
 name = "loxmqttrelay"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 # The toolchain CI and the image build with; mqtt-glide 0.6 alone needs 1.88.
 rust-version = "1.100"
@@ -46,7 +46,7 @@ env_logger = "0.11.13"
 # makes tracing fall back to the `log` facade whenever no subscriber is
 # listening, so they reach the same env_logger output as everything else.
 tracing = { version = "0.1.45", default-features = false, features = ["std", "log"] }
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 base64 = "0.23.1"
 # Pin the rustls crypto provider explicitly: exactly one is required, and `ring`
 # builds without cmake/NASM on the ARM targets this ships to.
@@ -56,7 +56,7 @@ mqtt-glide = { version = "0.6.0", default-features = false, features = ["tls-rus
 # `config` is the whitelist sync's download: `LoxClient::config_xml` lists
 # /prog, fetches the newest deployment with the session token and unpacks the
 # LoxCC container (LZ4 + CRC32, sometimes inside a zip).
-loxwebsocket = { version = "0.7.0", features = ["config"] }
+loxwebsocket = { version = "0.7.1", features = ["config"] }
 arc-swap = "1.9.5"
 # The monitoring endpoint: three GET routes. All of these are already in the
 # graph - hyper and its helpers through loxwebsocket, jiff (which writes one
@@ -80,13 +80,13 @@ toml_edit = { version = "0.25.22", default-features = false, features = ["parse"
 # getuid/getgid for the "cannot write the config" hint, and uname for the startup
 # banner. Both need a syscall std does not expose; rustix is the way to make them
 # without putting the crate's first `unsafe` block in a diagnostic message.
-rustix = { version = "1.1.6", features = ["process", "system"] }
+rustix = { version = "1.1.7", features = ["process", "system"] }
 # The configuration XML. Only one fixed query is ever run against it, so this is
 # a streaming scan rather than a DOM - both faster on a 2.5 MB document and more
 # tolerant of malformed input, since it can stop and keep what it already has.
 # That tolerance is a requirement: these files turn up with duplicate attributes
 # and unclosed elements, and refusing one outright means no whitelist at all.
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 # The relay's allocator. The image links musl statically, and musl's own malloc
 # serialises every allocation behind one lock: on the data hot path, measured
@@ -94,7 +94,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 # expensive as mimalloc does, and even single-threaded it cost about 50% more.
 # The price is a few MB more resident memory. Set in main.rs only, so the
 # launcher and the tests keep the system allocator.
-mimalloc = { version = "0.1.52", default-features = false }
+mimalloc = { version = "3.7.3", default-features = false }
 
 # tracing is not used directly; it is a dependency only to enable its `log`
 # feature (see the comment on it above), which cargo-machete cannot see.

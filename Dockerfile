@@ -2,7 +2,7 @@
 # -------------------------------------
 # 1) Build stage
 # -------------------------------------
-FROM rust:1-slim-bookworm AS builder
+FROM rust:1-slim-trixie AS builder
 
 # musl, so the result is a static binary with no loader and no libc to ship. That
 # is what makes the final stage `scratch` possible; against glibc it would need a
